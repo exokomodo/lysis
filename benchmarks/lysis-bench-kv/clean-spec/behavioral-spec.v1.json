@@ -1,0 +1,229 @@
+{
+  "schema_version": "lysis.behavioral-spec.v1",
+  "run_id": "lysis-bench-kv-tier0",
+  "clean_room_sanitized": true,
+  "wire_interoperability_constants": [
+    {
+      "name": "lkv1_magic_ascii",
+      "value": "LKV1",
+      "justification": "Binary container header magic bytes required for format interoperability"
+    },
+    {
+      "name": "lkv1_magic_hex",
+      "value": "hex:4c4b5631",
+      "justification": "Hexadecimal encoding of the 4-byte binary header magic"
+    },
+    {
+      "name": "flag_db",
+      "value": "--db",
+      "justification": "CLI flag identifying the storage file path"
+    },
+    {
+      "name": "flag_json",
+      "value": "--json",
+      "justification": "CLI flag enabling canonical JSON listing output"
+    },
+    {
+      "name": "flag_with_timestamp",
+      "value": "--with-timestamp",
+      "justification": "CLI flag adding UTC RFC3339 timestamp to stats output"
+    },
+    {
+      "name": "err_key_not_found",
+      "value": "ERR_KEY_NOT_FOUND",
+      "justification": "Wire stderr token for missing keys"
+    },
+    {
+      "name": "err_corrupt_store",
+      "value": "ERR_CORRUPT_STORE",
+      "justification": "Wire stderr token for invalid magic or checksum failures"
+    }
+  ],
+  "data_schemas": {
+    "LKV1BinaryFrame": {
+      "type": "object",
+      "required": [
+        "magic",
+        "version",
+        "flags",
+        "count",
+        "entries",
+        "crc32_ieee"
+      ],
+      "properties": {
+        "magic": {
+          "type": "string",
+          "const": "LKV1"
+        },
+        "version": {
+          "type": "integer",
+          "const": 1
+        },
+        "flags": {
+          "type": "integer",
+          "const": 0
+        },
+        "count": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 65535
+        },
+        "entries": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "key",
+              "value"
+            ],
+            "properties": {
+              "key": {
+                "type": "string"
+              },
+              "value": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "crc32_ieee": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    }
+  },
+  "state_machines": [
+    {
+      "id": "SM-0001",
+      "feature_id": "FEAT-0001",
+      "initial_state": "ABSENT",
+      "transitions": [
+        {
+          "from": "ABSENT",
+          "event": "SET_KEY",
+          "to": "PRESENT",
+          "outputs": [
+            "exit:0",
+            "stdout:OK <key>"
+          ]
+        },
+        {
+          "from": "PRESENT",
+          "event": "GET_KEY",
+          "to": "PRESENT",
+          "outputs": [
+            "exit:0",
+            "stdout:<value>"
+          ]
+        },
+        {
+          "from": "PRESENT",
+          "event": "DEL_KEY",
+          "to": "ABSENT",
+          "outputs": [
+            "exit:0",
+            "stdout:DELETED <key>"
+          ]
+        },
+        {
+          "from": "ABSENT",
+          "event": "GET_KEY",
+          "to": "ABSENT",
+          "outputs": [
+            "exit:3",
+            "stderr:ERR_KEY_NOT_FOUND"
+          ]
+        }
+      ]
+    }
+  ],
+  "interfaces": [
+    {
+      "id": "IF-CLI-SET",
+      "kind": "cli_subcommand",
+      "command": "set",
+      "flags": [
+        {
+          "name": "--db",
+          "type": "string",
+          "description": "Filesystem path to the binary key-value store"
+        }
+      ],
+      "exit_codes": {
+        "0": "record written",
+        "2": "invalid invocation arguments",
+        "4": "corrupt existing store"
+      },
+      "invariants": [
+        "Creates a new checksummed store file when the path does not yet exist",
+        "Writes keys in ascending lexicographical byte order"
+      ]
+    },
+    {
+      "id": "IF-CLI-GET",
+      "kind": "cli_subcommand",
+      "command": "get",
+      "flags": [
+        {
+          "name": "--db",
+          "type": "string",
+          "description": "Filesystem path to the binary key-value store"
+        }
+      ],
+      "exit_codes": {
+        "0": "value printed to stdout",
+        "2": "invalid invocation arguments",
+        "3": "missing key or store",
+        "4": "invalid header or checksum mismatch"
+      },
+      "invariants": [
+        "Prints the exact UTF-8 value followed by a single newline on exit code 0"
+      ]
+    },
+    {
+      "id": "IF-CLI-LIST",
+      "kind": "cli_subcommand",
+      "command": "list",
+      "flags": [
+        {
+          "name": "--db",
+          "type": "string",
+          "description": "Filesystem path to the binary key-value store"
+        },
+        {
+          "name": "--json",
+          "type": "bool",
+          "default": false,
+          "description": "Emit entries as a JSON object keyed by entry name"
+        }
+      ],
+      "exit_codes": {
+        "0": "listing written to stdout",
+        "4": "invalid header or checksum mismatch"
+      },
+      "invariants": [
+        "Emits key=value lines ordered lexicographically by key when --json is false"
+      ]
+    }
+  ],
+  "user_journeys": [
+    {
+      "id": "CUJ-0001",
+      "actor": "CLI Operator",
+      "trigger": "Writes two entries out of alphabetical order and runs list",
+      "steps": [
+        "Invoke set for key beta with value two",
+        "Invoke set for key alpha with value one",
+        "Invoke list on the same store path"
+      ],
+      "expected_outcome": "Exits 0 and emits alpha=one followed by beta=two"
+    },
+    {
+      "id": "CUJ-0002",
+      "actor": "CLI Operator",
+      "trigger": "Attempts to read a store whose checksum bytes were modified",
+      "expected_outcome": "Exits 4 and prints ERR_CORRUPT_STORE on stderr without printing partial values"
+    }
+  ]
+}

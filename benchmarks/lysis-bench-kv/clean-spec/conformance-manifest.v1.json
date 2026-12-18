@@ -1,0 +1,312 @@
+{
+  "schema_version": "lysis.conformance-manifest.v1",
+  "run_id": "lysis-bench-kv-tier0",
+  "oracle_modes_supported": [
+    "golden_fixture",
+    "live_oracle_proxy"
+  ],
+  "normalizers": {
+    "strip_iso_timestamps": {
+      "kind": "regex_replace",
+      "pattern": "\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z",
+      "replacement": "<TS>"
+    },
+    "normalize_temp_paths": {
+      "kind": "path_placeholder",
+      "placeholder": "<TMP>"
+    },
+    "canonical_json": {
+      "kind": "json_canonicalize"
+    }
+  },
+  "tests": [
+    {
+      "id": "CONF-0001",
+      "feature_id": "FEAT-0001",
+      "priority": "required",
+      "oracle_mode": "golden_fixture",
+      "runner": "cli",
+      "input": {
+        "setup_steps": [
+          [
+            "set",
+            "--db",
+            "{WORKDIR}/store.lkv",
+            "alpha",
+            "one"
+          ]
+        ],
+        "args": [
+          "get",
+          "--db",
+          "{WORKDIR}/store.lkv",
+          "alpha"
+        ],
+        "env": {}
+      },
+      "expected": {
+        "exit_code": 0,
+        "stdout": "one\n",
+        "stderr_empty": true
+      },
+      "normalizers": [],
+      "timeout_ms": 5000
+    },
+    {
+      "id": "CONF-0002",
+      "feature_id": "FEAT-0001",
+      "priority": "required",
+      "oracle_mode": "golden_fixture",
+      "runner": "cli",
+      "input": {
+        "setup_steps": [
+          [
+            "set",
+            "--db",
+            "{WORKDIR}/store.lkv",
+            "alpha",
+            "one"
+          ]
+        ],
+        "args": [
+          "get",
+          "--db",
+          "{WORKDIR}/store.lkv",
+          "missing"
+        ],
+        "env": {}
+      },
+      "expected": {
+        "exit_code": 3,
+        "stdout": "",
+        "stderr_contains": "ERR_KEY_NOT_FOUND"
+      },
+      "normalizers": [],
+      "timeout_ms": 5000
+    },
+    {
+      "id": "CONF-0003",
+      "feature_id": "FEAT-0001",
+      "priority": "required",
+      "oracle_mode": "live_oracle_proxy",
+      "runner": "cli",
+      "input": {
+        "setup_steps": [
+          [
+            "set",
+            "--db",
+            "{WORKDIR}/store.lkv",
+            "alpha",
+            "one"
+          ],
+          [
+            "del",
+            "--db",
+            "{WORKDIR}/store.lkv",
+            "alpha"
+          ]
+        ],
+        "args": [
+          "get",
+          "--db",
+          "{WORKDIR}/store.lkv",
+          "alpha"
+        ],
+        "env": {}
+      },
+      "expected": {},
+      "normalizers": [],
+      "timeout_ms": 5000
+    },
+    {
+      "id": "CONF-0004",
+      "feature_id": "FEAT-0002",
+      "priority": "required",
+      "oracle_mode": "golden_fixture",
+      "runner": "cli",
+      "input": {
+        "setup_steps": [
+          [
+            "set",
+            "--db",
+            "{WORKDIR}/store.lkv",
+            "beta",
+            "two"
+          ],
+          [
+            "set",
+            "--db",
+            "{WORKDIR}/store.lkv",
+            "alpha",
+            "one"
+          ]
+        ],
+        "args": [
+          "list",
+          "--db",
+          "{WORKDIR}/store.lkv"
+        ],
+        "env": {}
+      },
+      "expected": {
+        "exit_code": 0,
+        "stdout_fixture": "fixtures/out/list_sorted.txt",
+        "stderr_empty": true
+      },
+      "normalizers": [],
+      "timeout_ms": 5000
+    },
+    {
+      "id": "CONF-0005",
+      "feature_id": "FEAT-0002",
+      "priority": "required",
+      "oracle_mode": "golden_fixture",
+      "runner": "cli",
+      "input": {
+        "setup_steps": [
+          [
+            "set",
+            "--db",
+            "{WORKDIR}/store.lkv",
+            "beta",
+            "two"
+          ],
+          [
+            "set",
+            "--db",
+            "{WORKDIR}/store.lkv",
+            "alpha",
+            "one"
+          ]
+        ],
+        "args": [
+          "list",
+          "--db",
+          "{WORKDIR}/store.lkv",
+          "--json"
+        ],
+        "env": {}
+      },
+      "expected": {
+        "exit_code": 0,
+        "stdout_fixture": "fixtures/out/list_json.json",
+        "stderr_empty": true
+      },
+      "normalizers": [
+        "canonical_json"
+      ],
+      "timeout_ms": 5000
+    },
+    {
+      "id": "CONF-0006",
+      "feature_id": "FEAT-0002",
+      "priority": "required",
+      "oracle_mode": "golden_fixture",
+      "runner": "cli",
+      "input": {
+        "setup_steps": [
+          [
+            "set",
+            "--db",
+            "{WORKDIR}/store.lkv",
+            "alpha",
+            "one"
+          ]
+        ],
+        "args": [
+          "stats",
+          "--db",
+          "{WORKDIR}/store.lkv",
+          "--with-timestamp"
+        ],
+        "env": {}
+      },
+      "expected": {
+        "exit_code": 0,
+        "stdout_fixture": "fixtures/out/stats_ts.txt",
+        "stderr_empty": true
+      },
+      "normalizers": [
+        "strip_iso_timestamps"
+      ],
+      "timeout_ms": 5000
+    },
+    {
+      "id": "CONF-0007",
+      "feature_id": "FEAT-0003",
+      "priority": "required",
+      "oracle_mode": "golden_fixture",
+      "runner": "cli",
+      "input": {
+        "setup_steps": [
+          [
+            "set",
+            "--db",
+            "{WORKDIR}/store.lkv",
+            "beta",
+            "two"
+          ],
+          [
+            "set",
+            "--db",
+            "{WORKDIR}/store.lkv",
+            "alpha",
+            "one"
+          ]
+        ],
+        "args": [
+          "export-hex",
+          "--db",
+          "{WORKDIR}/store.lkv"
+        ],
+        "env": {}
+      },
+      "expected": {
+        "exit_code": 0,
+        "stdout_fixture": "fixtures/out/export_hex.txt",
+        "stderr_empty": true
+      },
+      "normalizers": [],
+      "timeout_ms": 5000
+    },
+    {
+      "id": "CONF-0008",
+      "feature_id": "FEAT-0003",
+      "priority": "required",
+      "oracle_mode": "golden_fixture",
+      "runner": "cli",
+      "input": {
+        "args": [
+          "get",
+          "--db",
+          "{FIXTURES}/fixtures/in/corrupt.lkv",
+          "alpha"
+        ],
+        "env": {}
+      },
+      "expected": {
+        "exit_code": 4,
+        "stdout": "",
+        "stderr_contains": "ERR_CORRUPT_STORE"
+      },
+      "normalizers": [],
+      "timeout_ms": 5000
+    },
+    {
+      "id": "CONF-0009",
+      "feature_id": "FEAT-0003",
+      "priority": "optional",
+      "oracle_mode": "live_oracle_proxy",
+      "runner": "cli",
+      "input": {
+        "args": [
+          "crash-internal"
+        ],
+        "env": {}
+      },
+      "expected": {},
+      "normalizers": [],
+      "timeout_ms": 5000
+    }
+  ]
+}

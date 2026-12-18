@@ -2,12 +2,17 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/exokomodo/lysis/internal/adapters"
+	"github.com/exokomodo/lysis/internal/firewall"
 	"github.com/exokomodo/lysis/internal/schemas"
 )
 
@@ -106,16 +111,131 @@ func TestRunHelp(t *testing.T) {
 	}
 }
 
+func TestRunInitAuditAndVerifyAuditCLI(t *testing.T) {
+	wsDir := filepath.Join(t.TempDir(), "bench-ws")
+
+	// 1. lysis init --synthetic-benchmark
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"init", "--dir", wsDir, "--run-id", "lysis-cli-test", "--synthetic-benchmark", "--json"}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("init code=%d stderr=%s", code, stderr.String())
+	}
+	var initRes initOutput
+	if err := json.Unmarshal(stdout.Bytes(), &initRes); err != nil {
+		t.Fatalf("unmarshal init output: %v", err)
+	}
+	if initRes.Mode != schemas.ModeCleanRoom || !initRes.IsSyntheticBenchmark {
+		t.Fatalf("unexpected init output: %+v", initRes)
+	}
+
+	// Refuse mode mutation via init.
+	stdout.Reset()
+	stderr.Reset()
+	code = run([]string{"init", "--dir", wsDir, "--mode", "standard"}, &stdout, &stderr)
+	if code == 0 {
+		t.Fatalf("expected non-zero exit when attempting to mutate mode after init")
+	}
+
+	// Seed a minimal clean behavioral-spec.v1.json into firewall/sanitized-bundle/.
+	spec := schemas.BehavioralSpec{
+		SchemaVersion:                 schemas.VersionBehavioralSpec,
+		RunID:                         "lysis-cli-test",
+		CleanRoomSanitized:            true,
+		WireInteroperabilityConstants: []schemas.WireInteroperabilityConstant{{Name: "flag", Value: "--db", Justification: "CLI flag"}},
+		DataSchemas:                   map[string]map[string]any{},
+		StateMachines:                 []schemas.StateMachine{},
+		Interfaces:                    []schemas.InterfaceSpec{},
+		UserJourneys:                  []schemas.UserJourney{},
+	}
+	rawSpec, _ := json.MarshalIndent(spec, "", "  ")
+	bundleSpecPath := filepath.Join(wsDir, firewall.FirewallDirName, firewall.SanitizedBundleDirName, schemas.BehavioralSpecSchema)
+	if err := os.WriteFile(bundleSpecPath, rawSpec, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. lysis audit --auto-approve-clean-audit --json
+	stdout.Reset()
+	stderr.Reset()
+	code = run([]string{"audit", "--dir", wsDir, "--auto-approve-clean-audit", "--json"}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("audit code=%d stdout=%s stderr=%s", code, stdout.String(), stderr.String())
+	}
+	var auditRes auditOutput
+	if err := json.Unmarshal(stdout.Bytes(), &auditRes); err != nil {
+		t.Fatalf("unmarshal audit output: %v\n%s", err, stdout.String())
+	}
+	if !auditRes.Report.Passed || !auditRes.Promoted {
+		t.Fatalf("expected clean audit + promotion, got %+v", auditRes)
+	}
+
+	// 3. lysis verify-audit --json
+	stdout.Reset()
+	stderr.Reset()
+	code = run([]string{"verify-audit", "--dir", wsDir, "--json"}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("verify-audit code=%d stderr=%s", code, stderr.String())
+	}
+	var verifyRes verifyAuditOutput
+	if err := json.Unmarshal(stdout.Bytes(), &verifyRes); err != nil {
+		t.Fatalf("unmarshal verify-audit output: %v", err)
+	}
+	if verifyRes.Status != "ok" || verifyRes.Entries != 3 {
+		t.Fatalf("unexpected verify-audit output: %+v", verifyRes)
+	}
+
+	// 4. Tamper 1 byte in provenance ledger -> verify-audit fails.
+	ledgerPath := filepath.Join(wsDir, firewall.FirewallDirName, firewall.ProvenanceLedgerFilename)
+	rawLedger, err := os.ReadFile(ledgerPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tampered := bytes.Replace(rawLedger, []byte("lysis-cli-test"), []byte("lysis-cli-tesX"), 1)
+	if err := os.WriteFile(ledgerPath, tampered, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	code = run([]string{"verify-audit", "--file", ledgerPath}, &stdout, &stderr)
+	if code == 0 {
+		t.Fatalf("expected verify-audit to fail after 1-byte tamper")
+	}
+}
+
+func TestRunOracleServeLifecycle(t *testing.T) {
+	dir := t.TempDir()
+	manifest := schemas.ConformanceManifest{
+		SchemaVersion:        schemas.VersionConformanceManifest,
+		RunID:                "lysis-oracle-cli",
+		OracleModesSupported: []string{"golden_fixture"},
+		Normalizers:          map[string]schemas.Normalizer{},
+		Tests:                []schemas.ConformanceTest{},
+	}
+	mPath := filepath.Join(dir, schemas.ConformanceManifestSchema)
+	b, _ := json.Marshal(manifest)
+	if err := os.WriteFile(mPath, b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 150*time.Millisecond)
+	defer cancel()
+
+	var stdout, stderr bytes.Buffer
+	code := runOracleServe(ctx, []string{"--manifest", mPath, "--listen", "127.0.0.1:0"}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("oracle-serve exit code = %d, stderr = %s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "oracle proxy listening on") {
+		t.Fatalf("expected listen banner, got stdout=%q", stdout.String())
+	}
+}
+
 func TestRunPlannedStubCommands(t *testing.T) {
 	stubs := []string{
-		"init",
 		"run",
 		"analyze",
-		"audit",
 		"scaffold",
 		"compile-issues",
 		"verify",
-		"oracle-serve",
 		"mcp",
 	}
 	for _, cmd := range stubs {

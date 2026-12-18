@@ -1,0 +1,86 @@
+{
+  "schema_version": "lysis.feature-inventory.v1",
+  "run_id": "lysis-bench-kv-tier0",
+  "target_classification": {
+    "primary_kind": "cli_tui",
+    "secondary_kinds": [
+      "file_format_protocol",
+      "native_binary"
+    ],
+    "observed_surfaces": {
+      "cli_commands": 6,
+      "file_formats": 1,
+      "exit_codes": 4
+    }
+  },
+  "features": [
+    {
+      "id": "FEAT-0001",
+      "slug": "kv-crud-operations",
+      "title": "Persist, retrieve, and remove UTF-8 key-value records via CLI",
+      "category": "storage",
+      "surface_refs": [
+        "cli:set",
+        "cli:get",
+        "cli:del"
+      ],
+      "evidence_kinds": [
+        "dynamic_cli_probe"
+      ],
+      "confidence": 0.99,
+      "parity_decision": "must-have",
+      "dependencies": [],
+      "conformance_test_ids": [
+        "CONF-0001",
+        "CONF-0002",
+        "CONF-0003"
+      ]
+    },
+    {
+      "id": "FEAT-0002",
+      "slug": "sorted-listing-and-stats",
+      "title": "Enumerate stored entries in deterministic key order and report store metrics",
+      "category": "reporting",
+      "surface_refs": [
+        "cli:list",
+        "cli:stats"
+      ],
+      "evidence_kinds": [
+        "dynamic_cli_probe"
+      ],
+      "confidence": 0.98,
+      "parity_decision": "must-have",
+      "dependencies": [
+        "FEAT-0001"
+      ],
+      "conformance_test_ids": [
+        "CONF-0004",
+        "CONF-0005",
+        "CONF-0006"
+      ]
+    },
+    {
+      "id": "FEAT-0003",
+      "slug": "lkv1-binary-framing",
+      "title": "Serialize and validate checksummed LKV1 binary storage files",
+      "category": "data-format",
+      "surface_refs": [
+        "cli:export-hex",
+        "format:lkv1"
+      ],
+      "evidence_kinds": [
+        "format_corpus",
+        "dynamic_cli_probe"
+      ],
+      "confidence": 0.99,
+      "parity_decision": "must-have",
+      "dependencies": [
+        "FEAT-0001"
+      ],
+      "conformance_test_ids": [
+        "CONF-0007",
+        "CONF-0008"
+      ]
+    }
+  ]
+}
