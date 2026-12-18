@@ -1,0 +1,106 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://exokomodo.com/schemas/lysis/provenance-audit.v1.json",
+  "$comment": "Dedicated to the public domain under CC0-1.0 by ExoKomodo (2026).",
+  "title": "Lysis Provenance & Clean-Room Audit Entry (v1)",
+  "description": "Single record schema for the append-only, SHA-256 hash-chained provenance-audit.v1.jsonl clean-room audit ledger.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "seq",
+    "ts",
+    "event",
+    "prev_sha256",
+    "entry_sha256"
+  ],
+  "properties": {
+    "seq": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "ts": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "event": {
+      "type": "string",
+      "enum": [
+        "run_initialized",
+        "worker_session_tainted",
+        "firewall_scan_failed",
+        "firewall_scan_passed",
+        "firewall_gate_approved",
+        "firewall_gate_rejected",
+        "architecture_gate_approved",
+        "repo_scaffolded",
+        "issue_verified",
+        "release_gate_approved"
+      ]
+    },
+    "mode": {
+      "type": "string",
+      "enum": [
+        "clean-room",
+        "standard"
+      ]
+    },
+    "target_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "worker_session_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "compartment": {
+      "type": "string",
+      "enum": [
+        "room_a",
+        "firewall",
+        "room_b"
+      ]
+    },
+    "node_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "scanner_version": {
+      "type": "string",
+      "minLength": 1
+    },
+    "errors": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "warnings": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "max_ngram_overlap": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "approver": {
+      "type": "string",
+      "minLength": 1
+    },
+    "promoted_artifacts": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "string",
+        "pattern": "^sha256:[0-9a-f]{64}$"
+      }
+    },
+    "metadata": {
+      "type": "object"
+    },
+    "prev_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "entry_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    }
+  }
+}

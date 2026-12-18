@@ -1,0 +1,142 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://exokomodo.com/schemas/lysis/conformance-manifest.v1.json",
+  "$comment": "Dedicated to the public domain under CC0-1.0 by ExoKomodo (2026).",
+  "title": "Lysis Conformance Test Manifest (v1)",
+  "description": "Black-box executable verification contract bridging Room B candidate builds with golden fixtures and the Black-Box Oracle Proxy.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "run_id",
+    "oracle_modes_supported",
+    "normalizers",
+    "tests"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "lysis.conformance-manifest.v1"
+    },
+    "run_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "oracle_modes_supported": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/oracleMode"
+      },
+      "uniqueItems": true
+    },
+    "normalizers": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "kind"
+        ],
+        "properties": {
+          "kind": {
+            "type": "string",
+            "enum": [
+              "regex_replace",
+              "path_placeholder",
+              "float_tolerance",
+              "json_canonicalize",
+              "dom_a11y_projection"
+            ]
+          },
+          "pattern": {
+            "type": "string"
+          },
+          "replacement": {
+            "type": "string"
+          },
+          "placeholder": {
+            "type": "string"
+          },
+          "tolerance": {
+            "type": "number",
+            "minimum": 0
+          }
+        }
+      }
+    },
+    "tests": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "feature_id",
+          "priority",
+          "oracle_mode",
+          "runner",
+          "input",
+          "expected",
+          "normalizers",
+          "timeout_ms"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^CONF-[0-9]{4,}$"
+          },
+          "feature_id": {
+            "type": "string",
+            "pattern": "^FEAT-[0-9]{4,}$"
+          },
+          "priority": {
+            "type": "string",
+            "enum": [
+              "required",
+              "optional"
+            ]
+          },
+          "oracle_mode": {
+            "$ref": "#/$defs/oracleMode"
+          },
+          "runner": {
+            "type": "string",
+            "enum": [
+              "cli",
+              "http",
+              "websocket",
+              "playwright",
+              "format",
+              "library"
+            ]
+          },
+          "input": {
+            "type": "object"
+          },
+          "expected": {
+            "type": "object"
+          },
+          "normalizers": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "timeout_ms": {
+            "type": "integer",
+            "minimum": 1
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "oracleMode": {
+      "type": "string",
+      "enum": [
+        "golden_fixture",
+        "live_oracle_proxy"
+      ]
+    }
+  }
+}

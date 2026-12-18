@@ -1,0 +1,138 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://exokomodo.com/schemas/lysis/issue.v1.json",
+  "$comment": "Dedicated to the public domain under CC0-1.0 by ExoKomodo (2026).",
+  "title": "Lysis Internal Issue (v1)",
+  "description": "Concrete, dependency-ordered execution unit compiled in Stage 4 and claimed by Stage 5 Room B workers.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "id",
+    "title",
+    "status",
+    "priority",
+    "feature_ids",
+    "depends_on",
+    "owned_paths",
+    "acceptance_criteria",
+    "conformance_test_ids",
+    "clean_room_spec_digests"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "lysis.issue.v1"
+    },
+    "id": {
+      "type": "string",
+      "pattern": "^ISS-[0-9]{4,}$"
+    },
+    "title": {
+      "type": "string",
+      "minLength": 1
+    },
+    "status": {
+      "type": "string",
+      "enum": [
+        "ready",
+        "in_progress",
+        "blocked",
+        "done"
+      ]
+    },
+    "priority": {
+      "type": "string",
+      "enum": [
+        "p0",
+        "p1",
+        "p2",
+        "p3"
+      ]
+    },
+    "feature_ids": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^FEAT-[0-9]{4,}$"
+      }
+    },
+    "cuj_refs": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^CUJ-[0-9]{4,}$"
+      }
+    },
+    "depends_on": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^ISS-[0-9]{4,}$"
+      }
+    },
+    "owned_paths": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "acceptance_criteria": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "conformance_test_ids": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^CONF-[0-9]{4,}$"
+      }
+    },
+    "clean_room_spec_digests": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "string",
+        "pattern": "^sha256:[0-9a-f]{64}$"
+      }
+    },
+    "estimated_complexity": {
+      "type": "string",
+      "enum": [
+        "small",
+        "medium",
+        "large"
+      ]
+    },
+    "work_graph_subgraph_id": {
+      "type": "string"
+    },
+    "github_sync": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "repo": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "issue_number": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 1
+        },
+        "url": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    }
+  }
+}
