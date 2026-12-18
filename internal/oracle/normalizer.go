@@ -63,7 +63,7 @@ func applySchemaNormalizer(s string, n schemas.Normalizer, extraPaths []string) 
 	case "float_tolerance":
 		return normalizeFloats(s, n.Tolerance), nil
 	case "dom_a11y_projection":
-		return normalizeWhitespace(s), nil
+		return ProjectDOMAccessibilityTree(s), nil
 	default:
 		return s, nil
 	}
@@ -81,8 +81,10 @@ func applyBuiltinNormalizer(s, name string, extraPaths []string) string {
 		return normalizeLineEndings(s)
 	case "normalize_whitespace", "whitespace":
 		return normalizeWhitespace(s)
-	case "json_canonicalize", "json":
+	case "json_canonicalize", "json", "canonical_json":
 		return canonicalizeJSONIfValid(s)
+	case "dom_a11y_projection", "a11y":
+		return ProjectDOMAccessibilityTree(s)
 	default:
 		return s
 	}

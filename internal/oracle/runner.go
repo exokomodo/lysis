@@ -8,6 +8,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -31,6 +34,7 @@ type ProxyConfig struct {
 	ManifestPath    string
 	FixturesBaseDir string
 	TargetCmd       []string
+	TargetURL       string
 	TargetDir       string
 	DefaultTimeout  time.Duration
 }
@@ -120,9 +124,9 @@ func (p *Proxy) TestCount() int {
 	return len(p.testsByID)
 }
 
-// TargetConfigured reports whether a live Room A target command is configured.
+// TargetConfigured reports whether a live Room A target command or HTTP URL is configured.
 func (p *Proxy) TargetConfigured() bool {
-	return len(p.cfg.TargetCmd) > 0
+	return len(p.cfg.TargetCmd) > 0 || strings.TrimSpace(p.cfg.TargetURL) != ""
 }
 
 // RunCase executes a single pre-registered conformance case and returns a scrubbed differential result.
@@ -132,14 +136,18 @@ func (p *Proxy) RunCase(ctx context.Context, req RunCaseRequest) (RunCaseRespons
 		return RunCaseResponse{}, fmt.Errorf("%w: %q", ErrUnknownTestCase, req.TestID)
 	}
 
-	candidateCmd := resolveCandidateCmd(req)
-	if len(candidateCmd) == 0 {
-		return RunCaseResponse{}, ErrCandidateRequired
-	}
-
 	timeout := p.cfg.DefaultTimeout
 	if tc.TimeoutMS > 0 {
 		timeout = time.Duration(tc.TimeoutMS) * time.Millisecond
+	}
+
+	if tc.Runner == "http" || (tc.Runner == "playwright" && resolveCandidateURL(req) != "") {
+		return p.runHTTPCase(ctx, tc, req, timeout)
+	}
+
+	candidateCmd := resolveCandidateCmd(req)
+	if len(candidateCmd) == 0 {
+		return RunCaseResponse{}, ErrCandidateRequired
 	}
 
 	candOut, candWorkDir, err := p.executeCLI(ctx, candidateCmd, tc, req.CandidateEnv, timeout)
@@ -505,4 +513,359 @@ func nonNilSlice(s []string) []string {
 		return []string{}
 	}
 	return s
+}
+
+// --- HTTP Conformance Runner (golden_fixture & live_oracle_proxy) ---
+
+type httpExecOutput struct {
+	statusCode int
+	mediaType  string
+	body       string
+	duration   time.Duration
+}
+
+func (p *Proxy) runHTTPCase(ctx context.Context, tc schemas.ConformanceTest, req RunCaseRequest, timeout time.Duration) (RunCaseResponse, error) {
+	candBaseURL := resolveCandidateURL(req)
+	if candBaseURL == "" {
+		return RunCaseResponse{}, ErrCandidateRequired
+	}
+
+	candOut, err := p.executeHTTPTest(ctx, candBaseURL, tc, timeout)
+	if err != nil {
+		return RunCaseResponse{}, fmt.Errorf("execute HTTP candidate: %w", err)
+	}
+
+	normActualBody, err := ApplyNormalizers(candOut.body, tc.Normalizers, p.manifest.Normalizers, nil)
+	if err != nil {
+		return RunCaseResponse{}, fmt.Errorf("normalize HTTP candidate body: %w", err)
+	}
+
+	actualErrClass := ""
+	if candOut.statusCode >= 400 {
+		actualErrClass = fmt.Sprintf("CANDIDATE_HTTP_STATUS(%d)", candOut.statusCode)
+	}
+	actual := CaseResult{
+		ExitCode:   candOut.statusCode,
+		Stdout:     normActualBody,
+		Stderr:     candOut.mediaType,
+		ErrorClass: actualErrClass,
+		DurationMS: candOut.duration.Milliseconds(),
+	}
+
+	switch tc.OracleMode {
+	case "golden_fixture":
+		return p.compareHTTPGoldenFixture(tc, actual)
+	case "live_oracle_proxy":
+		return p.compareHTTPLiveTarget(ctx, tc, actual, timeout)
+	default:
+		return RunCaseResponse{}, fmt.Errorf("unsupported oracle_mode %q", tc.OracleMode)
+	}
+}
+
+func (p *Proxy) compareHTTPGoldenFixture(tc schemas.ConformanceTest, actual CaseResult) (RunCaseResponse, error) {
+	expectedStatus := http.StatusOK
+	if v, ok := tc.Expected["status_code"]; ok {
+		expectedStatus = intFromAny(v)
+	} else if v, ok := tc.Expected["exit_code"]; ok {
+		expectedStatus = intFromAny(v)
+	}
+
+	expectedMediaType := ""
+	if ct, ok := tc.Expected["content_type"].(string); ok {
+		expectedMediaType = normalizeHTTPMediaType(ct)
+	}
+
+	rawExpectedBody := ""
+	hasBodyExpectation := false
+	switch {
+	case isNonEmptyString(tc.Expected["body_fixture"]):
+		rel, _ := tc.Expected["body_fixture"].(string)
+		b, err := os.ReadFile(filepath.Join(p.cfg.FixturesBaseDir, filepath.FromSlash(rel)))
+		if err != nil {
+			return RunCaseResponse{}, fmt.Errorf("read body_fixture %s: %w", rel, err)
+		}
+		rawExpectedBody = string(b)
+		hasBodyExpectation = true
+	case isNonEmptyString(tc.Expected["stdout_fixture"]):
+		rel, _ := tc.Expected["stdout_fixture"].(string)
+		b, err := os.ReadFile(filepath.Join(p.cfg.FixturesBaseDir, filepath.FromSlash(rel)))
+		if err != nil {
+			return RunCaseResponse{}, fmt.Errorf("read stdout_fixture %s: %w", rel, err)
+		}
+		rawExpectedBody = string(b)
+		hasBodyExpectation = true
+	case tc.Expected["body"] != nil:
+		if s, ok := tc.Expected["body"].(string); ok {
+			rawExpectedBody = s
+		} else if b, err := json.Marshal(tc.Expected["body"]); err == nil {
+			rawExpectedBody = string(b)
+		}
+		hasBodyExpectation = true
+	case tc.Expected["stdout"] != nil:
+		if s, ok := tc.Expected["stdout"].(string); ok {
+			rawExpectedBody = s
+			hasBodyExpectation = true
+		}
+	}
+
+	normExpectedBody := ""
+	if hasBodyExpectation {
+		var err error
+		normExpectedBody, err = ApplyNormalizers(rawExpectedBody, tc.Normalizers, p.manifest.Normalizers, nil)
+		if err != nil {
+			return RunCaseResponse{}, fmt.Errorf("normalize expected HTTP body: %w", err)
+		}
+	}
+
+	expected := CaseResult{
+		ExitCode: expectedStatus,
+		Stdout:   normExpectedBody,
+		Stderr:   expectedMediaType,
+	}
+
+	var diffs []string
+	if actual.ExitCode != expected.ExitCode {
+		diffs = append(diffs, fmt.Sprintf("%s: status_code expected %d got %d", tc.ID, expected.ExitCode, actual.ExitCode))
+	}
+	if expectedMediaType != "" && actual.Stderr != expectedMediaType {
+		diffs = append(diffs, fmt.Sprintf("%s: content_type expected %q got %q", tc.ID, expectedMediaType, actual.Stderr))
+	}
+	if hasBodyExpectation && actual.Stdout != expected.Stdout {
+		diffs = append(diffs, tc.ID+": normalized HTTP body mismatch")
+	}
+
+	for _, shaKey := range []string{"body_sha256", "stdout_sha256"} {
+		if wantSHA, ok := tc.Expected[shaKey].(string); ok && wantSHA != "" {
+			sum := sha256.Sum256([]byte(actual.Stdout))
+			gotSHA := hex.EncodeToString(sum[:])
+			if !strings.EqualFold(gotSHA, wantSHA) {
+				diffs = append(diffs, fmt.Sprintf("%s: %s expected %s got %s", tc.ID, shaKey, wantSHA, gotSHA))
+			}
+		}
+	}
+
+	if sub, ok := tc.Expected["body_contains"].(string); ok && sub != "" {
+		if !strings.Contains(actual.Stdout, sub) {
+			diffs = append(diffs, fmt.Sprintf("%s: expected HTTP body to contain %q", tc.ID, sub))
+		}
+	}
+
+	if reqKeys := stringSliceFromAny(tc.Expected["json_keys"]); len(reqKeys) > 0 {
+		var obj map[string]any
+		if err := json.Unmarshal([]byte(actual.Stdout), &obj); err != nil {
+			diffs = append(diffs, tc.ID+": expected JSON object response body")
+		} else {
+			for _, k := range reqKeys {
+				if _, exists := obj[k]; !exists {
+					diffs = append(diffs, fmt.Sprintf("%s: missing expected JSON key %q", tc.ID, k))
+				}
+			}
+		}
+	}
+
+	return RunCaseResponse{
+		TestID:             tc.ID,
+		OracleMode:         tc.OracleMode,
+		Passed:             len(diffs) == 0,
+		DiffSummary:        nonNilSlice(diffs),
+		NormalizedExpected: expected,
+		NormalizedActual:   actual,
+		Metrics: map[string]any{
+			"candidate_duration_ms": actual.DurationMS,
+			"normalizers_applied":   len(tc.Normalizers),
+			"runner":                "http",
+		},
+	}, nil
+}
+
+func (p *Proxy) compareHTTPLiveTarget(ctx context.Context, tc schemas.ConformanceTest, actual CaseResult, timeout time.Duration) (RunCaseResponse, error) {
+	targetBaseURL := p.resolveTargetURL()
+	if targetBaseURL == "" {
+		return RunCaseResponse{}, ErrTargetNotConfigured
+	}
+
+	targetOut, err := p.executeHTTPTest(ctx, targetBaseURL, tc, timeout)
+	if err != nil {
+		return RunCaseResponse{}, fmt.Errorf("execute sandboxed HTTP target: %w", err)
+	}
+
+	scrubbedBody := ScrubTargetOutput(targetOut.body, p.forbiddenPaths)
+	normExpectedBody, err := ApplyNormalizers(scrubbedBody, tc.Normalizers, p.manifest.Normalizers, nil)
+	if err != nil {
+		return RunCaseResponse{}, fmt.Errorf("normalize HTTP target body: %w", err)
+	}
+
+	errClass := ""
+	if targetOut.statusCode >= 400 {
+		errClass = fmt.Sprintf("TARGET_HTTP_STATUS(%d)", targetOut.statusCode)
+	}
+	expected := CaseResult{
+		ExitCode:   targetOut.statusCode,
+		Stdout:     normExpectedBody,
+		Stderr:     targetOut.mediaType,
+		ErrorClass: errClass,
+		DurationMS: targetOut.duration.Milliseconds(),
+	}
+
+	var diffs []string
+	if actual.ExitCode != expected.ExitCode {
+		diffs = append(diffs, fmt.Sprintf("%s: status_code expected %d got %d", tc.ID, expected.ExitCode, actual.ExitCode))
+	}
+	if expected.Stderr != "" && actual.Stderr != "" && actual.Stderr != expected.Stderr {
+		diffs = append(diffs, fmt.Sprintf("%s: content_type expected %q got %q", tc.ID, expected.Stderr, actual.Stderr))
+	}
+	if actual.Stdout != expected.Stdout {
+		diffs = append(diffs, tc.ID+": normalized HTTP body mismatch")
+	}
+
+	return RunCaseResponse{
+		TestID:             tc.ID,
+		OracleMode:         tc.OracleMode,
+		Passed:             len(diffs) == 0,
+		DiffSummary:        nonNilSlice(diffs),
+		NormalizedExpected: expected,
+		NormalizedActual:   actual,
+		Metrics: map[string]any{
+			"target_duration_ms":    expected.DurationMS,
+			"candidate_duration_ms": actual.DurationMS,
+			"normalizers_applied":   len(tc.Normalizers),
+			"runner":                "http",
+		},
+	}, nil
+}
+
+func (p *Proxy) executeHTTPTest(ctx context.Context, baseURL string, tc schemas.ConformanceTest, timeout time.Duration) (httpExecOutput, error) {
+	client := &http.Client{Timeout: timeout}
+
+	if rawSetup, ok := tc.Input["setup_requests"].([]any); ok {
+		for idx, item := range rawSetup {
+			stepMap, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			if _, err := doSingleHTTPRequest(ctx, client, baseURL, stepMap); err != nil {
+				return httpExecOutput{}, fmt.Errorf("setup request %d failed: %w", idx, err)
+			}
+		}
+	}
+
+	return doSingleHTTPRequest(ctx, client, baseURL, tc.Input)
+}
+
+func doSingleHTTPRequest(ctx context.Context, client *http.Client, baseURL string, spec map[string]any) (httpExecOutput, error) {
+	parsedBase, err := url.Parse(strings.TrimSpace(baseURL))
+	if err != nil {
+		return httpExecOutput{}, fmt.Errorf("parse base URL %q: %w", baseURL, err)
+	}
+
+	method := http.MethodGet
+	if m, ok := spec["method"].(string); ok && strings.TrimSpace(m) != "" {
+		method = strings.ToUpper(strings.TrimSpace(m))
+	}
+	reqPath := "/"
+	if p, ok := spec["path"].(string); ok && strings.TrimSpace(p) != "" {
+		reqPath = strings.TrimSpace(p)
+	}
+	parsedPath, err := url.Parse(reqPath)
+	if err != nil {
+		return httpExecOutput{}, fmt.Errorf("parse request path %q: %w", reqPath, err)
+	}
+	targetURL := parsedBase.ResolveReference(parsedPath)
+
+	if qMap, ok := spec["query"].(map[string]any); ok && len(qMap) > 0 {
+		q := targetURL.Query()
+		for k, v := range qMap {
+			q.Set(k, fmt.Sprint(v))
+		}
+		targetURL.RawQuery = q.Encode()
+	} else if qStr, ok := spec["query"].(string); ok && strings.TrimSpace(qStr) != "" {
+		targetURL.RawQuery = strings.TrimPrefix(strings.TrimSpace(qStr), "?")
+	}
+
+	var bodyReader io.Reader
+	autoJSON := false
+	if rawBody, exists := spec["body"]; exists && rawBody != nil {
+		switch b := rawBody.(type) {
+		case string:
+			bodyReader = strings.NewReader(b)
+		default:
+			encoded, encErr := json.Marshal(b)
+			if encErr != nil {
+				return httpExecOutput{}, fmt.Errorf("marshal request body: %w", encErr)
+			}
+			bodyReader = bytes.NewReader(encoded)
+			autoJSON = true
+		}
+	}
+
+	req, err := http.NewRequestWithContext(ctx, method, targetURL.String(), bodyReader)
+	if err != nil {
+		return httpExecOutput{}, fmt.Errorf("build HTTP request: %w", err)
+	}
+	if autoJSON {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if hdrMap, ok := spec["headers"].(map[string]any); ok {
+		for k, v := range hdrMap {
+			req.Header.Set(k, fmt.Sprint(v))
+		}
+	}
+
+	start := time.Now()
+	resp, err := client.Do(req)
+	elapsed := time.Since(start)
+	if err != nil {
+		return httpExecOutput{}, fmt.Errorf("HTTP %s %s failed: %w", method, targetURL.Path, err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil {
+		return httpExecOutput{}, fmt.Errorf("read HTTP response body: %w", err)
+	}
+
+	return httpExecOutput{
+		statusCode: resp.StatusCode,
+		mediaType:  normalizeHTTPMediaType(resp.Header.Get("Content-Type")),
+		body:       string(respBytes),
+		duration:   elapsed,
+	}, nil
+}
+
+func (p *Proxy) resolveTargetURL() string {
+	if u := strings.TrimSpace(p.cfg.TargetURL); isHTTPURL(u) {
+		return u
+	}
+	if len(p.cfg.TargetCmd) == 1 && isHTTPURL(p.cfg.TargetCmd[0]) {
+		return strings.TrimSpace(p.cfg.TargetCmd[0])
+	}
+	return ""
+}
+
+func resolveCandidateURL(req RunCaseRequest) string {
+	if u := strings.TrimSpace(req.CandidateEndpointOrCmd); isHTTPURL(u) {
+		return u
+	}
+	if len(req.CandidateCmd) == 1 && isHTTPURL(req.CandidateCmd[0]) {
+		return strings.TrimSpace(req.CandidateCmd[0])
+	}
+	return ""
+}
+
+func isHTTPURL(s string) bool {
+	lower := strings.ToLower(strings.TrimSpace(s))
+	return strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://")
+}
+
+func normalizeHTTPMediaType(ct string) string {
+	trimmed := strings.TrimSpace(strings.ToLower(ct))
+	if semi := strings.IndexByte(trimmed, ';'); semi >= 0 {
+		trimmed = strings.TrimSpace(trimmed[:semi])
+	}
+	return trimmed
+}
+
+func isNonEmptyString(v any) bool {
+	s, ok := v.(string)
+	return ok && strings.TrimSpace(s) != ""
 }

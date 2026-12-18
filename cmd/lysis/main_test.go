@@ -302,3 +302,23 @@ func TestRunUnknownCommand(t *testing.T) {
 		t.Fatalf("unexpected stderr: %q", stderr.String())
 	}
 }
+
+func TestRunCompileIssuesSyncGitHubRequiresRepo(t *testing.T) {
+	specsDir := filepath.Join("..", "..", "benchmarks", "lysis-bench-notes", "clean-spec")
+	outDir := filepath.Join(t.TempDir(), "issues")
+
+	var stdout, stderr bytes.Buffer
+	code := run([]string{
+		"compile-issues",
+		"--specs-dir", specsDir,
+		"--out-dir", outDir,
+		"--lang", "typescript",
+		"--sync-github",
+	}, &stdout, &stderr)
+	if code == 0 {
+		t.Fatalf("expected non-zero exit when --sync-github is set without --github-repo")
+	}
+	if !strings.Contains(stderr.String(), "github_repo") {
+		t.Fatalf("expected github_repo error message, got stderr=%q", stderr.String())
+	}
+}

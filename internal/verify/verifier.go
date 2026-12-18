@@ -33,6 +33,7 @@ type VerifyOptions struct {
 	OracleURL      string
 	OracleSocket   string
 	TargetCmd      []string
+	TargetURL      string
 	DefaultTimeout time.Duration
 }
 
@@ -198,6 +199,7 @@ func Verify(ctx context.Context, opts VerifyOptions) (*VerificationReport, error
 		localProxy, err = oracle.NewProxy(oracle.ProxyConfig{
 			ManifestPath:   manifestPath,
 			TargetCmd:      opts.TargetCmd,
+			TargetURL:      opts.TargetURL,
 			TargetDir:      targetDir,
 			DefaultTimeout: opts.DefaultTimeout,
 		})
@@ -221,6 +223,9 @@ func Verify(ctx context.Context, opts VerifyOptions) (*VerificationReport, error
 			TestID:       tc.ID,
 			CandidateCmd: candidateCmd,
 			CandidateEnv: opts.CandidateEnv,
+		}
+		if len(candidateCmd) == 1 && (strings.HasPrefix(candidateCmd[0], "http://") || strings.HasPrefix(candidateCmd[0], "https://")) {
+			req.CandidateEndpointOrCmd = candidateCmd[0]
 		}
 
 		var resp oracle.RunCaseResponse
@@ -369,9 +374,8 @@ func selectConformanceTests(manifest schemas.ConformanceManifest, opts VerifyOpt
 	default:
 		out := make([]schemas.ConformanceTest, 0, len(manifest.Tests))
 		for _, tc := range manifest.Tests {
-			// Only execute CLI runner cases against candidate binary when running all manifest tests;
-			// skip non-executable metadata-only format records that lack CLI args.
-			if tc.Runner == "format" {
+			// Skip non-executable metadata-only format/library records that lack CLI args or HTTP paths.
+			if tc.Runner == "format" || tc.Runner == "library" {
 				if _, hasArgs := tc.Input["args"]; !hasArgs {
 					continue
 				}
@@ -387,7 +391,7 @@ func selectConformanceTests(manifest schemas.ConformanceManifest, opts VerifyOpt
 		if !ok {
 			return nil, fmt.Errorf("%w: %q", oracle.ErrUnknownTestCase, id)
 		}
-		if tc.Runner == "format" {
+		if tc.Runner == "format" || tc.Runner == "library" {
 			if _, hasArgs := tc.Input["args"]; !hasArgs {
 				continue
 			}

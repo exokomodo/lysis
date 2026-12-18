@@ -1,0 +1,158 @@
+{
+  "schema_version": "lysis.behavioral-spec.v1",
+  "run_id": "lysis-bench-notes-tier2",
+  "clean_room_sanitized": true,
+  "wire_interoperability_constants": [
+    {
+      "name": "api_health_path",
+      "value": "/api/health",
+      "justification": "Health check HTTP endpoint path"
+    },
+    {
+      "name": "api_notes_path",
+      "value": "/api/notes",
+      "justification": "Notes collection REST API path"
+    },
+    {
+      "name": "openapi_path",
+      "value": "/openapi.json",
+      "justification": "OpenAPI service discovery path"
+    },
+    {
+      "name": "media_type_json",
+      "value": "application/json",
+      "justification": "REST API JSON media type"
+    }
+  ],
+  "data_schemas": {
+    "HealthResponse": {
+      "type": "object",
+      "required": [
+        "status",
+        "service",
+        "count"
+      ],
+      "properties": {
+        "status": {
+          "type": "string",
+          "const": "ok"
+        },
+        "service": {
+          "type": "string"
+        },
+        "count": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "NoteRecord": {
+      "type": "object",
+      "required": [
+        "id",
+        "title",
+        "tags"
+      ],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1
+        },
+        "url": {
+          "type": "string"
+        },
+        "tags": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "body": {
+          "type": "string"
+        }
+      }
+    }
+  },
+  "state_machines": [
+    {
+      "id": "SM-0001",
+      "feature_id": "FEAT-0003",
+      "initial_state": "EMPTY",
+      "transitions": [
+        {
+          "from": "EMPTY",
+          "event": "POST /api/notes",
+          "guard": "non-empty title",
+          "to": "POPULATED",
+          "outputs": [
+            "status:201"
+          ]
+        },
+        {
+          "from": "POPULATED",
+          "event": "DELETE /api/notes/{id}",
+          "guard": "existing note id",
+          "to": "EMPTY",
+          "outputs": [
+            "status:200"
+          ]
+        }
+      ]
+    }
+  ],
+  "interfaces": [
+    {
+      "id": "IF-UI-ROOT",
+      "kind": "ui_view",
+      "endpoint": "/",
+      "method": "GET",
+      "invariants": [
+        "Renders banner, navigation, main, and contentinfo ARIA landmarks",
+        "Exposes accessible POST /api/notes form with labeled title, url, tags, and body controls"
+      ]
+    },
+    {
+      "id": "IF-HTTP-GET-API-HEALTH",
+      "kind": "http_endpoint",
+      "endpoint": "/api/health",
+      "method": "GET",
+      "invariants": [
+        "Returns HTTP 200 with application/json payload conforming to HealthResponse"
+      ]
+    },
+    {
+      "id": "IF-HTTP-POST-API-NOTES",
+      "kind": "http_endpoint",
+      "endpoint": "/api/notes",
+      "method": "POST",
+      "invariants": [
+        "Accepts JSON or URL-encoded form payload with required title and returns HTTP 201"
+      ]
+    }
+  ],
+  "user_journeys": [
+    {
+      "id": "CUJ-0001",
+      "actor": "Self-Hosted User",
+      "trigger": "Opens the notes workspace at / and creates a new note",
+      "steps": [
+        "Load / and verify banner, navigation, main, form, and contentinfo landmarks",
+        "Submit labeled title, url, tags, and body controls via POST /api/notes"
+      ],
+      "expected_outcome": "Service returns HTTP 201 with NoteRecord and lists the created item via GET /api/notes"
+    },
+    {
+      "id": "CUJ-0002",
+      "actor": "API Consumer",
+      "trigger": "Checks health and deletes an existing note by identifier",
+      "steps": [
+        "Query GET /api/health to verify service readiness",
+        "Issue DELETE /api/notes/{id} for a saved note"
+      ],
+      "expected_outcome": "Service deletes the note and returns HTTP 200 with confirmation JSON"
+    }
+  ]
+}

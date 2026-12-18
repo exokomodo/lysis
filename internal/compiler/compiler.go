@@ -34,13 +34,14 @@ type Options struct {
 
 // IssueIndex summarizes compiled Stage 4 issues written to room-b/issues/index.json.
 type IssueIndex struct {
-	RunID                string            `json:"run_id"`
-	Language             string            `json:"language,omitempty"`
-	IssueCount           int               `json:"issue_count"`
-	IssueIDs             []string          `json:"issue_ids"`
-	CleanRoomSpecDigests map[string]string `json:"clean_room_spec_digests"`
-	Stage5ExpandFile     string            `json:"stage5_expand_file"`
-	ValidationPassed     bool              `json:"validation_passed"`
+	RunID                string                        `json:"run_id"`
+	Language             string                        `json:"language,omitempty"`
+	IssueCount           int                           `json:"issue_count"`
+	IssueIDs             []string                      `json:"issue_ids"`
+	CleanRoomSpecDigests map[string]string             `json:"clean_room_spec_digests"`
+	Stage5ExpandFile     string                        `json:"stage5_expand_file"`
+	ValidationPassed     bool                          `json:"validation_passed"`
+	GitHubSync           map[string]schemas.GitHubSync `json:"github_sync,omitempty"`
 }
 
 // Result holds all compiled Stage 4 artifacts and validation results.

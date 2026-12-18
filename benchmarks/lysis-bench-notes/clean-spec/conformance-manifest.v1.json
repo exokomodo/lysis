@@ -1,0 +1,106 @@
+{
+  "schema_version": "lysis.conformance-manifest.v1",
+  "run_id": "lysis-bench-notes-tier2",
+  "oracle_modes_supported": [
+    "golden_fixture",
+    "live_oracle_proxy"
+  ],
+  "normalizers": {
+    "canonical_json": {
+      "kind": "json_canonicalize"
+    },
+    "dom_a11y_projection": {
+      "kind": "dom_a11y_projection"
+    }
+  },
+  "tests": [
+    {
+      "id": "CONF-0001",
+      "feature_id": "FEAT-0001",
+      "priority": "required",
+      "oracle_mode": "live_oracle_proxy",
+      "runner": "http",
+      "input": {
+        "method": "GET",
+        "path": "/"
+      },
+      "expected": {
+        "status_code": 200,
+        "content_type": "text/html"
+      },
+      "normalizers": [
+        "dom_a11y_projection"
+      ],
+      "timeout_ms": 5000
+    },
+    {
+      "id": "CONF-0002",
+      "feature_id": "FEAT-0002",
+      "priority": "required",
+      "oracle_mode": "golden_fixture",
+      "runner": "http",
+      "input": {
+        "method": "GET",
+        "path": "/api/health"
+      },
+      "expected": {
+        "status_code": 200,
+        "content_type": "application/json",
+        "body_fixture": "fixtures/health.json"
+      },
+      "normalizers": [
+        "canonical_json"
+      ],
+      "timeout_ms": 5000
+    },
+    {
+      "id": "CONF-0003",
+      "feature_id": "FEAT-0003",
+      "priority": "required",
+      "oracle_mode": "golden_fixture",
+      "runner": "http",
+      "input": {
+        "method": "GET",
+        "path": "/api/notes"
+      },
+      "expected": {
+        "status_code": 200,
+        "content_type": "application/json",
+        "body": {
+          "notes": []
+        }
+      },
+      "normalizers": [
+        "canonical_json"
+      ],
+      "timeout_ms": 5000
+    },
+    {
+      "id": "CONF-0004",
+      "feature_id": "FEAT-0003",
+      "priority": "required",
+      "oracle_mode": "live_oracle_proxy",
+      "runner": "http",
+      "input": {
+        "method": "POST",
+        "path": "/api/notes",
+        "body": {
+          "title": "Clean-room verification note",
+          "url": "https://example.org/docs",
+          "tags": [
+            "clean-room"
+          ],
+          "body": "Black-box API check"
+        }
+      },
+      "expected": {
+        "status_code": 201,
+        "content_type": "application/json"
+      },
+      "normalizers": [
+        "canonical_json"
+      ],
+      "timeout_ms": 5000
+    }
+  ]
+}

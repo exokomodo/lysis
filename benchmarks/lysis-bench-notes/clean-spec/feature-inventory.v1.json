@@ -1,0 +1,78 @@
+{
+  "schema_version": "lysis.feature-inventory.v1",
+  "run_id": "lysis-bench-notes-tier2",
+  "target_classification": {
+    "primary_kind": "web_app_api",
+    "secondary_kinds": [
+      "file_format_protocol"
+    ],
+    "observed_surfaces": {
+      "ui_route": 1,
+      "ui_form": 1,
+      "http_endpoint": 5
+    }
+  },
+  "features": [
+    {
+      "id": "FEAT-0001",
+      "slug": "notes-semantic-web-workspace",
+      "title": "Render semantic ARIA HTML workspace with navigation and note creation form",
+      "category": "web-ui",
+      "surface_refs": [
+        "ui:route:root",
+        "ui:form:post:api-notes"
+      ],
+      "evidence_kinds": [
+        "http_a11y_crawl"
+      ],
+      "confidence": 0.98,
+      "parity_decision": "must-have",
+      "dependencies": [],
+      "conformance_test_ids": [
+        "CONF-0001"
+      ]
+    },
+    {
+      "id": "FEAT-0002",
+      "slug": "notes-health-endpoint",
+      "title": "Serve JSON health status endpoint reporting service readiness and note count",
+      "category": "protocol-api",
+      "surface_refs": [
+        "http:get:api-health"
+      ],
+      "evidence_kinds": [
+        "protocol_net_live_probe"
+      ],
+      "confidence": 0.99,
+      "parity_decision": "must-have",
+      "dependencies": [],
+      "conformance_test_ids": [
+        "CONF-0002"
+      ]
+    },
+    {
+      "id": "FEAT-0003",
+      "slug": "notes-crud-rest-api",
+      "title": "List, create, and delete notes via JSON REST endpoints with deterministic IDs",
+      "category": "protocol-api",
+      "surface_refs": [
+        "http:get:api-notes",
+        "http:post:api-notes",
+        "http:delete:api-notes-id"
+      ],
+      "evidence_kinds": [
+        "protocol_net_live_probe",
+        "protocol_net_openapi"
+      ],
+      "confidence": 0.98,
+      "parity_decision": "must-have",
+      "dependencies": [
+        "FEAT-0002"
+      ],
+      "conformance_test_ids": [
+        "CONF-0003",
+        "CONF-0004"
+      ]
+    }
+  ]
+}

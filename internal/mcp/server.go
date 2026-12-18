@@ -344,41 +344,19 @@ func (s *Server) handleAdapterProbe(ctx context.Context, rawArgs json.RawMessage
 	}
 
 	env := adapters.ProbeEnvironmentWith(s.opts.Lookup)
-	builtins := []adapters.AnalyzerAdapter{
-		adapters.NewCLIProbeAdapter(),
-		adapters.NewFormatCorpusAdapter(),
-	}
-	builtinCaps := make([]adapters.AdapterCapabilities, 0, len(builtins))
-	for _, a := range builtins {
-		capInfo, err := a.ProbeCapabilities(ctx)
-		if err == nil {
-			builtinCaps = append(builtinCaps, capInfo)
-		}
-	}
+	reg := adapters.NewDefaultRegistry()
+	builtinCaps := reg.ProbeAll(ctx)
 
 	externalAdapters := make([]adapters.AdapterCapabilities, 0)
 	if dir := strings.TrimSpace(in.AdaptersDir); dir != "" {
-		entries, err := os.ReadDir(dir)
+		discovered, err := reg.DiscoverExternal(ctx, dir)
 		if err != nil {
 			return nil, &toolErrorBody{
 				Code:    "ADAPTERS_DIR_ERROR",
 				Message: fmt.Sprintf("read adapters_dir %s: %v", dir, err),
 			}
 		}
-		for _, entry := range entries {
-			if entry.IsDir() {
-				continue
-			}
-			fullPath := filepath.Join(dir, entry.Name())
-			info, statErr := entry.Info()
-			if statErr != nil || info.Mode()&0o111 == 0 {
-				continue
-			}
-			sub := adapters.NewSubprocessAdapter(entry.Name(), fullPath, nil, nil)
-			if capInfo, probeErr := sub.ProbeCapabilities(ctx); probeErr == nil {
-				externalAdapters = append(externalAdapters, capInfo)
-			}
-		}
+		externalAdapters = discovered
 	}
 
 	return map[string]any{

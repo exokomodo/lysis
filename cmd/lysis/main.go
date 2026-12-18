@@ -96,8 +96,9 @@ type runCommandOutput struct {
 }
 
 type compileIssuesOutput struct {
-	Result   *compiler.Result                  `json:"result"`
-	Expanded *blueprints.GraphMutationResponse `json:"expanded,omitempty"`
+	Result     *compiler.Result                  `json:"result"`
+	GitHubSync *compiler.GitHubSyncResult        `json:"github_sync,omitempty"`
+	Expanded   *blueprints.GraphMutationResponse `json:"expanded,omitempty"`
 }
 
 type verifyCommandOutput struct {
@@ -403,9 +404,12 @@ func runAnalyze(ctx context.Context, args []string, stdout, stderr io.Writer) in
 	fs := flag.NewFlagSet("analyze", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	dir := fs.String("dir", ".", "workspace root directory")
-	targetPath := fs.String("target", "", "target executable or artifact path (defaults to lysis.toml target_ref)")
-	corpusRaw := fs.String("corpus", "", "comma-separated file/directory paths for format-corpus inspection")
-	adaptersRaw := fs.String("adapters", "auto", "comma-separated built-in adapters: auto, cli-probe, format-corpus")
+	targetPath := fs.String("target", "", "target executable, artifact path, or HTTP URL (defaults to lysis.toml target_ref)")
+	targetURL := fs.String("url", "", "live HTTP(S) target URL for web-cuj-playwright and protocol-net")
+	targetKind := fs.String("target-kind", "", "optional explicit target kind override")
+	corpusRaw := fs.String("corpus", "", "comma-separated file/directory paths for format-corpus or bytecode-bundle inspection")
+	adaptersRaw := fs.String("adapters", "auto", "comma-separated adapters: auto, cli-probe, format-corpus, binary-static, bytecode-bundle, web-cuj-playwright, protocol-net")
+	adaptersDir := fs.String("adapters-dir", "", "optional directory containing external lysis-adapter.v1 subprocess scripts/binaries")
 	asJSON := fs.Bool("json", false, "emit analysis summary as JSON")
 	if err := fs.Parse(args); err != nil {
 		return 2
@@ -426,6 +430,11 @@ func runAnalyze(ctx context.Context, args []string, stdout, stderr io.Writer) in
 	if resolvedTarget == "" {
 		resolvedTarget = strings.TrimSpace(ws.Config.TargetRef)
 	}
+	resolvedURL := strings.TrimSpace(*targetURL)
+	if resolvedURL == "" && (strings.HasPrefix(resolvedTarget, "http://") || strings.HasPrefix(resolvedTarget, "https://")) {
+		resolvedURL = resolvedTarget
+		resolvedTarget = ""
+	}
 
 	var corpusPaths []string
 	for _, p := range strings.Split(*corpusRaw, ",") {
@@ -434,28 +443,44 @@ func runAnalyze(ctx context.Context, args []string, stdout, stderr io.Writer) in
 		}
 	}
 
-	selected := parseCSVLower(*adaptersRaw)
-	autoMode := len(selected) == 0 || slices.Contains(selected, "auto")
-	wantCLI := slices.Contains(selected, "cli-probe")
-	wantFormat := slices.Contains(selected, "format-corpus")
-
-	if autoMode {
-		if resolvedTarget != "" {
-			if info, statErr := os.Stat(resolvedTarget); statErr == nil && !info.IsDir() {
-				wantCLI = true
-			}
-		}
-		if len(corpusPaths) > 0 {
-			wantFormat = true
-		} else if resolvedTarget != "" {
-			if info, statErr := os.Stat(resolvedTarget); statErr == nil && info.IsDir() {
-				wantFormat = true
-			}
+	reg := adapters.NewDefaultRegistry()
+	if strings.TrimSpace(*adaptersDir) != "" {
+		if _, discErr := reg.DiscoverExternal(ctx, *adaptersDir); discErr != nil {
+			_, _ = fmt.Fprintf(stderr, "analyze error: discover external adapters: %v\n", discErr)
+			return 1
 		}
 	}
 
-	if !wantCLI && !wantFormat {
-		_, _ = fmt.Fprintf(stderr, "analyze error: no applicable adapters selected (pass --target and/or --corpus)\n")
+	baseRef := adapters.TargetRef{
+		Kind: schemas.TargetKind(strings.TrimSpace(*targetKind)),
+		Path: resolvedTarget,
+		URL:  resolvedURL,
+		Metadata: map[string]any{
+			"corpus_paths": corpusPaths,
+			"bundle_paths": corpusPaths,
+			"har_paths":    corpusPaths,
+		},
+	}
+
+	selectedNames := parseCSVLower(*adaptersRaw)
+	autoMode := len(selectedNames) == 0 || slices.Contains(selectedNames, "auto")
+
+	var chosen []adapters.AnalyzerAdapter
+	if autoMode {
+		chosen = reg.ForTarget(baseRef)
+	} else {
+		for _, name := range selectedNames {
+			a, ok := reg.Get(name)
+			if !ok {
+				_, _ = fmt.Fprintf(stderr, "analyze error: unknown adapter %q (available: %s)\n", name, strings.Join(reg.Names(), ", "))
+				return 1
+			}
+			chosen = append(chosen, a)
+		}
+	}
+
+	if len(chosen) == 0 {
+		_, _ = fmt.Fprintf(stderr, "analyze error: no applicable adapters selected (pass --target, --url, and/or --corpus)\n")
 		return 1
 	}
 
@@ -465,58 +490,29 @@ func runAnalyze(ctx context.Context, args []string, stdout, stderr io.Writer) in
 		adaptersRun []string
 	)
 
-	if wantCLI {
-		if resolvedTarget == "" {
-			_, _ = fmt.Fprintf(stderr, "analyze error: cli-probe requires --target\n")
-			return 1
-		}
-		cliAdapter := adapters.NewCLIProbeAdapter()
-		ref := adapters.TargetRef{Kind: schemas.TargetCLITUI, Path: resolvedTarget}
-		surf, err := cliAdapter.Discover(ctx, ref, ws.RoomACapturesDir())
-		if err != nil {
-			_, _ = fmt.Fprintf(stderr, "analyze error (cli-probe discover): %v\n", err)
+	// Stage 1: Surface Discovery across selected adapters.
+	for _, adapter := range chosen {
+		ref := targetRefForAdapter(adapter.Name(), baseRef, corpusPaths)
+		surf, discErr := adapter.Discover(ctx, ref, ws.RoomACapturesDir())
+		if discErr != nil {
+			_, _ = fmt.Fprintf(stderr, "analyze error (%s discover): %v\n", adapter.Name(), discErr)
 			return 1
 		}
 		mergeSurfaceFragment(&inv, surf)
-		_ = writePrettyJSONFile(filepath.Join(ws.RoomAFragmentsDir(), "cli-probe.surface.json"), surf)
-
-		frag, err := cliAdapter.Analyze(ctx, ref, inv, ws.RoomACapturesDir())
-		if err != nil {
-			_, _ = fmt.Fprintf(stderr, "analyze error (cli-probe analyze): %v\n", err)
-			return 1
-		}
-		fragments = append(fragments, frag)
-		adaptersRun = append(adaptersRun, cliAdapter.Name())
-		_ = writePrettyJSONFile(filepath.Join(ws.RoomAFragmentsDir(), "cli-probe.analysis.json"), frag)
+		_ = writePrettyJSONFile(filepath.Join(ws.RoomAFragmentsDir(), adapter.Name()+".surface.json"), surf)
 	}
 
-	if wantFormat {
-		fmtTarget := adapters.TargetRef{
-			Kind: schemas.TargetFileFormatProtocol,
-			Metadata: map[string]any{
-				"corpus_paths": corpusPaths,
-			},
-		}
-		if len(corpusPaths) == 0 && resolvedTarget != "" {
-			fmtTarget.Path = resolvedTarget
-		}
-		fmtAdapter := adapters.NewFormatCorpusAdapter()
-		surf, err := fmtAdapter.Discover(ctx, fmtTarget, ws.RoomACapturesDir())
-		if err != nil {
-			_, _ = fmt.Fprintf(stderr, "analyze error (format-corpus discover): %v\n", err)
-			return 1
-		}
-		mergeSurfaceFragment(&inv, surf)
-		_ = writePrettyJSONFile(filepath.Join(ws.RoomAFragmentsDir(), "format-corpus.surface.json"), surf)
-
-		frag, err := fmtAdapter.Analyze(ctx, fmtTarget, inv, ws.RoomACapturesDir())
-		if err != nil {
-			_, _ = fmt.Fprintf(stderr, "analyze error (format-corpus analyze): %v\n", err)
+	// Stage 2: Deep Analysis across selected adapters using the merged SurfaceInventory.
+	for _, adapter := range chosen {
+		ref := targetRefForAdapter(adapter.Name(), baseRef, corpusPaths)
+		frag, anErr := adapter.Analyze(ctx, ref, inv, ws.RoomACapturesDir())
+		if anErr != nil {
+			_, _ = fmt.Fprintf(stderr, "analyze error (%s analyze): %v\n", adapter.Name(), anErr)
 			return 1
 		}
 		fragments = append(fragments, frag)
-		adaptersRun = append(adaptersRun, fmtAdapter.Name())
-		_ = writePrettyJSONFile(filepath.Join(ws.RoomAFragmentsDir(), "format-corpus.analysis.json"), frag)
+		adaptersRun = append(adaptersRun, adapter.Name())
+		_ = writePrettyJSONFile(filepath.Join(ws.RoomAFragmentsDir(), adapter.Name()+".analysis.json"), frag)
 	}
 
 	bundle, err := adapters.AssembleSanitizedBundle(ws, inv, fragments)
@@ -547,6 +543,43 @@ func runAnalyze(ctx context.Context, args []string, stdout, stderr io.Writer) in
 	_, _ = fmt.Fprintf(stdout, "  conformance_tests: %d\n", out.ConformanceTests)
 	_, _ = fmt.Fprintf(stdout, "  ambiguities:       %d\n", len(out.Ambiguities))
 	return 0
+}
+
+func targetRefForAdapter(adapterName string, base adapters.TargetRef, corpusPaths []string) adapters.TargetRef {
+	ref := base
+	switch adapterName {
+	case "cli-probe":
+		if ref.Kind == "" {
+			ref.Kind = schemas.TargetCLITUI
+		}
+	case "binary-static":
+		if ref.Kind == "" {
+			ref.Kind = schemas.TargetNativeBinary
+		}
+	case "format-corpus":
+		ref.Kind = schemas.TargetFileFormatProtocol
+		if len(corpusPaths) > 0 {
+			ref.Path = ""
+		}
+	case "bytecode-bundle":
+		ref.Kind = schemas.TargetBytecodeVM
+		if len(corpusPaths) > 0 && ref.Path == "" {
+			ref.Metadata = map[string]any{"bundle_paths": corpusPaths}
+		}
+	case "web-cuj-playwright":
+		if ref.Kind == "" {
+			ref.Kind = schemas.TargetWebAppAPI
+		}
+	case "protocol-net":
+		if ref.Kind == "" {
+			if ref.URL != "" {
+				ref.Kind = schemas.TargetWebAppAPI
+			} else {
+				ref.Kind = schemas.TargetFileFormatProtocol
+			}
+		}
+	}
+	return ref
 }
 
 func runScaffold(ctx context.Context, args []string, stdout, stderr io.Writer) int {
@@ -613,6 +646,8 @@ func runCompileIssues(ctx context.Context, args []string, stdout, stderr io.Writ
 	parentNodeID := fs.String("parent-node-id", blueprints.DefaultStage4ExpandAnchor, "Organon parent_node_id anchor for stage5-expand.json")
 	expectedRev := fs.Int("expected-revision", 0, "optional Organon expected_revision for stage5-expand.json")
 	parityRaw := fs.String("parity", "", "comma-separated parity overrides (e.g. FEAT-0001=must-have,slug=drop)")
+	syncGitHub := fs.Bool("sync-github", false, "opt-in: synchronize compiled local issues to target GitHub repository")
+	githubRepo := fs.String("github-repo", "", "target GitHub repository (owner/repo) used when --sync-github is enabled")
 	expand := fs.Bool("expand", false, "also submit stage5-expand.json to Organon via graph_expand")
 	organonBin := fs.String("organon-bin", "", "explicit path to organon binary (for --expand)")
 	organonDB := fs.String("organon-db", "", "path to Organon SQLite database (for --expand)")
@@ -669,6 +704,18 @@ func runCompileIssues(ctx context.Context, args []string, stdout, stderr io.Writ
 		return 1
 	}
 
+	var ghSync *compiler.GitHubSyncResult
+	if *syncGitHub {
+		synced, syncErr := compiler.SyncGitHubIssues(ctx, res.OutputDir, compiler.GitHubSyncOptions{
+			Repo: *githubRepo,
+		})
+		if syncErr != nil {
+			_, _ = fmt.Fprintf(stderr, "compile-issues error: github sync: %v\n", syncErr)
+			return 1
+		}
+		ghSync = synced
+	}
+
 	var expanded *blueprints.GraphMutationResponse
 	if *expand {
 		dbPath := strings.TrimSpace(*organonDB)
@@ -690,14 +737,18 @@ func runCompileIssues(ctx context.Context, args []string, stdout, stderr io.Writ
 
 	if *asJSON {
 		return writeJSON(stdout, stderr, compileIssuesOutput{
-			Result:   res,
-			Expanded: expanded,
+			Result:     res,
+			GitHubSync: ghSync,
+			Expanded:   expanded,
 		})
 	}
 
 	_, _ = fmt.Fprintf(stdout, "compiled %d validated issue(s) into %s\n", len(res.Issues), res.OutputDir)
 	_, _ = fmt.Fprintf(stdout, "  index:         %s\n", res.IndexPath)
 	_, _ = fmt.Fprintf(stdout, "  stage5_expand: %s\n", res.Stage5ExpandPath)
+	if ghSync != nil {
+		_, _ = fmt.Fprintf(stdout, "  github_sync:   repo=%s created=%d updated=%d\n", ghSync.Repo, ghSync.Created, ghSync.Updated)
+	}
 	if expanded != nil {
 		_, _ = fmt.Fprintf(stdout, "  organon_expand: revision=%d added_nodes=%d\n", expanded.Revision, len(expanded.AddedNodes))
 	}
@@ -1010,6 +1061,7 @@ func runOracleServe(parentCtx context.Context, args []string, stdout, stderr io.
 	dir := fs.String("dir", ".", "workspace root directory")
 	manifestPath := fs.String("manifest", "", "explicit path to conformance-manifest.v1.json")
 	targetCmd := fs.String("target-cmd", "", "target command executed in live_oracle_proxy mode")
+	targetURL := fs.String("target-url", "", "target HTTP(S) base URL for live_oracle_proxy HTTP conformance cases")
 	listenAddr := fs.String("listen", "127.0.0.1:8787", "listen address (host:port or unix:///path/to/oracle.sock)")
 	if err := fs.Parse(args); err != nil {
 		return 2
@@ -1035,6 +1087,7 @@ func runOracleServe(parentCtx context.Context, args []string, stdout, stderr io.
 	proxy, err := oracle.NewProxy(oracle.ProxyConfig{
 		ManifestPath: mPath,
 		TargetCmd:    strings.Fields(strings.TrimSpace(*targetCmd)),
+		TargetURL:    strings.TrimSpace(*targetURL),
 		TargetDir:    targetDir,
 	})
 	if err != nil {

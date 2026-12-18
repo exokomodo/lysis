@@ -399,6 +399,9 @@ func ReduceConformanceCases(
 			"canonical_json": {
 				Kind: "json_canonicalize",
 			},
+			"dom_a11y_projection": {
+				Kind: "dom_a11y_projection",
+			},
 		},
 		Tests: tests,
 	}
@@ -509,11 +512,27 @@ func buildTargetClassification(inv SurfaceInventory, features []schemas.Feature)
 	}
 	if len(kinds) == 0 {
 		for _, f := range features {
-			if f.Category == "cli" && !slices.Contains(kinds, schemas.TargetCLITUI) {
-				kinds = append(kinds, schemas.TargetCLITUI)
-			}
-			if f.Category == "data-format" && !slices.Contains(kinds, schemas.TargetFileFormatProtocol) {
-				kinds = append(kinds, schemas.TargetFileFormatProtocol)
+			switch f.Category {
+			case "cli":
+				if !slices.Contains(kinds, schemas.TargetCLITUI) {
+					kinds = append(kinds, schemas.TargetCLITUI)
+				}
+			case "data-format":
+				if !slices.Contains(kinds, schemas.TargetFileFormatProtocol) {
+					kinds = append(kinds, schemas.TargetFileFormatProtocol)
+				}
+			case "web-ui", "protocol-api":
+				if !slices.Contains(kinds, schemas.TargetWebAppAPI) {
+					kinds = append(kinds, schemas.TargetWebAppAPI)
+				}
+			case "native-runtime":
+				if !slices.Contains(kinds, schemas.TargetNativeBinary) {
+					kinds = append(kinds, schemas.TargetNativeBinary)
+				}
+			case "bytecode-vm":
+				if !slices.Contains(kinds, schemas.TargetBytecodeVM) {
+					kinds = append(kinds, schemas.TargetBytecodeVM)
+				}
 			}
 		}
 	}
@@ -676,6 +695,14 @@ func renderBehavioralSpecMarkdown(
 		sort.Strings(names)
 		for _, name := range names {
 			fmt.Fprintf(&b, "- `%s`: defined in `behavioral-spec.v1.json`\n", name)
+		}
+		b.WriteByte('\n')
+	}
+
+	if len(spec.UserJourneys) > 0 {
+		b.WriteString("## Critical User Journeys\n\n")
+		for _, uj := range spec.UserJourneys {
+			fmt.Fprintf(&b, "- **%s** (%s): %s -> %s\n", uj.ID, uj.Actor, uj.Trigger, uj.ExpectedOutcome)
 		}
 		b.WriteByte('\n')
 	}
