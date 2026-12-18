@@ -164,3 +164,131 @@ type GateResolveRequest struct {
 	Comment      string         `json:"comment,omitempty"`
 	StateUpdates map[string]any `json:"state_updates,omitempty"`
 }
+
+// ArtifactInput attaches an artifact reference to node_progress, node_complete, or node_fail.
+type ArtifactInput struct {
+	ArtifactID string         `json:"artifact_id,omitempty"`
+	Kind       string         `json:"kind"`
+	URIOrPath  string         `json:"uri_or_path"`
+	SHA256     string         `json:"sha256,omitempty"`
+	MIMEType   string         `json:"mime_type,omitempty"`
+	Metadata   map[string]any `json:"metadata,omitempty"`
+}
+
+// GraphNextWorkRequest matches Organon's graph_next_work input payload.
+type GraphNextWorkRequest struct {
+	RunID        string   `json:"run_id"`
+	AgentID      string   `json:"agent_id,omitempty"`
+	SessionID    string   `json:"session_id,omitempty"`
+	Compartment  string   `json:"compartment,omitempty"`
+	Capabilities []string `json:"capabilities,omitempty"`
+	Limit        int      `json:"limit,omitempty"`
+}
+
+// WorkItem describes a single ready node returned by graph_next_work.
+type WorkItem struct {
+	NodeID             string           `json:"node_id"`
+	Kind               string           `json:"kind"`
+	Title              string           `json:"title"`
+	Description        string           `json:"description,omitempty"`
+	Priority           int              `json:"priority"`
+	Compartment        string           `json:"compartment,omitempty"`
+	Attempt            int              `json:"attempt"`
+	MaxRetries         int              `json:"max_retries"`
+	AcceptanceCriteria []string         `json:"acceptance_criteria,omitempty"`
+	Inputs             map[string]any   `json:"inputs,omitempty"`
+	FailureContext     map[string]any   `json:"failure_context,omitempty"`
+	StateSlice         map[string]any   `json:"state_slice"`
+	UpstreamArtifacts  []map[string]any `json:"upstream_artifacts,omitempty"`
+}
+
+// GateView summarizes an open Organon gate returned by graph_next_work or graph_status.
+type GateView struct {
+	GateID     string         `json:"gate_id"`
+	NodeID     string         `json:"node_id"`
+	Status     string         `json:"status"`
+	Prompt     string         `json:"prompt"`
+	Context    map[string]any `json:"context,omitempty"`
+	ResolvedBy string         `json:"resolved_by,omitempty"`
+	CreatedAt  string         `json:"created_at"`
+	ResolvedAt string         `json:"resolved_at,omitempty"`
+}
+
+// GraphNextWorkResponse matches Organon's graph_next_work response payload.
+type GraphNextWorkResponse struct {
+	RunID          string         `json:"run_id"`
+	RunStatus      string         `json:"run_status"`
+	ReadyWork      []WorkItem     `json:"ready_work"`
+	WaitingGates   []GateView     `json:"waiting_gates"`
+	BlockedSummary map[string]int `json:"blocked_summary"`
+}
+
+// NodeHeartbeatRequest matches Organon's node_heartbeat input payload.
+type NodeHeartbeatRequest struct {
+	RunID         string `json:"run_id"`
+	NodeID        string `json:"node_id"`
+	LeaseID       string `json:"lease_id"`
+	ExtendSeconds int    `json:"extend_seconds,omitempty"`
+}
+
+// NodeHeartbeatResponse matches Organon's node_heartbeat response payload.
+type NodeHeartbeatResponse struct {
+	NodeID         string `json:"node_id"`
+	LeaseID        string `json:"lease_id"`
+	LeaseExpiresAt string `json:"lease_expires_at"`
+}
+
+// NodeProgressRequest matches Organon's node_progress input payload.
+type NodeProgressRequest struct {
+	RunID     string          `json:"run_id"`
+	NodeID    string          `json:"node_id"`
+	LeaseID   string          `json:"lease_id"`
+	Percent   *int            `json:"percent,omitempty"`
+	Summary   string          `json:"summary,omitempty"`
+	Artifacts []ArtifactInput `json:"artifacts,omitempty"`
+}
+
+// NodeProgressResponse matches Organon's node_progress response payload.
+type NodeProgressResponse struct {
+	NodeID          string `json:"node_id"`
+	ProgressPercent int    `json:"progress_percent"`
+	LeaseExpiresAt  string `json:"lease_expires_at"`
+	EventSeq        int64  `json:"event_seq"`
+}
+
+// NodeFailRequest matches Organon's node_fail input payload.
+type NodeFailRequest struct {
+	RunID            string          `json:"run_id"`
+	NodeID           string          `json:"node_id"`
+	LeaseID          string          `json:"lease_id"`
+	ExpectedRevision *int            `json:"expected_revision,omitempty"`
+	ErrorSummary     string          `json:"error_summary"`
+	FailureClass     string          `json:"failure_class,omitempty"`
+	Diagnostics      map[string]any  `json:"diagnostics,omitempty"`
+	FailingCriteria  []string        `json:"failing_criteria,omitempty"`
+	Artifacts        []ArtifactInput `json:"artifacts,omitempty"`
+	StateUpdates     map[string]any  `json:"state_updates,omitempty"`
+	IdempotencyKey   string          `json:"idempotency_key,omitempty"`
+}
+
+// CycleTriggerView describes a back-edge traversal triggered by node_fail.
+type CycleTriggerView struct {
+	EdgeID         string   `json:"edge_id"`
+	TargetNode     string   `json:"target_node"`
+	TraversalCount int      `json:"traversal_count"`
+	MaxTraversals  int      `json:"max_traversals"`
+	ResetNodes     []string `json:"reset_nodes"`
+}
+
+// NodeFailResponse matches Organon's node_fail response payload.
+type NodeFailResponse struct {
+	RunID            string            `json:"run_id"`
+	NodeID           string            `json:"node_id"`
+	Status           string            `json:"status"`
+	CycleTriggered   *CycleTriggerView `json:"cycle_triggered,omitempty"`
+	BudgetExhausted  bool              `json:"budget_exhausted"`
+	NewlyReadyNodes  []string          `json:"newly_ready_nodes,omitempty"`
+	NewlyOpenedGates []string          `json:"newly_opened_gates,omitempty"`
+	RunStatus        string            `json:"run_status"`
+	EventSeq         int64             `json:"event_seq"`
+}

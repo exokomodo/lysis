@@ -229,20 +229,40 @@ func TestRunOracleServeLifecycle(t *testing.T) {
 	}
 }
 
-func TestRunPlannedStubCommands(t *testing.T) {
-	stubs := []string{
-		"verify",
-		"mcp",
+func TestRunVerifyUsageAndComplianceCLI(t *testing.T) {
+	wsDir := filepath.Join(t.TempDir(), "verify-ws")
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"init", "--dir", wsDir, "--run-id", "lysis-verify-cli", "--synthetic-benchmark"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("init code=%d stderr=%s", code, stderr.String())
 	}
-	for _, cmd := range stubs {
-		var stdout, stderr bytes.Buffer
-		code := run([]string{cmd}, &stdout, &stderr)
-		if code != 2 {
-			t.Errorf("command %q exit code = %d, want 2", cmd, code)
-		}
-		if !strings.Contains(stderr.String(), "Design 0003") {
-			t.Errorf("command %q stderr = %q, want Design 0003 reference", cmd, stderr.String())
-		}
+
+	// Omitting both --candidate and --compliance returns usage error (exit 2).
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"verify", "--dir", wsDir}, &stdout, &stderr); code != 2 {
+		t.Fatalf("verify without flags code = %d, want 2 (stderr=%s)", code, stderr.String())
+	}
+
+	// Compliance audit on uninitialized target-repo reports failure cleanly.
+	stdout.Reset()
+	stderr.Reset()
+	code := run([]string{"verify", "--dir", wsDir, "--compliance", "--json"}, &stdout, &stderr)
+	if code != 1 {
+		t.Fatalf("expected verify --compliance to fail on empty target-repo, got code=%d stdout=%s stderr=%s", code, stdout.String(), stderr.String())
+	}
+}
+
+func TestRunMCPHTTPLifecycle(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 150*time.Millisecond)
+	defer cancel()
+
+	var stdout, stderr bytes.Buffer
+	code := runMCP(ctx, []string{"--http", "127.0.0.1:0"}, &stdout, &stderr, nil)
+	if code != 0 {
+		t.Fatalf("mcp --http exit code = %d, stderr = %s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "lysis mcp listening on http://") {
+		t.Fatalf("expected listen banner, got stdout=%q", stdout.String())
 	}
 }
 

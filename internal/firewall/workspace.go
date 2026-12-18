@@ -352,6 +352,11 @@ func (w *Workspace) RoomBTargetRepoDir() string {
 	return filepath.Join(w.RoomBDir(), "target-repo")
 }
 
+// RoomBWorktreesDir returns the path to room-b/worktrees/.
+func (w *Workspace) RoomBWorktreesDir() string {
+	return filepath.Join(w.RoomBDir(), "worktrees")
+}
+
 func (w *Workspace) createDirectories() error {
 	if err := os.MkdirAll(w.Root, 0o755); err != nil {
 		return fmt.Errorf("create workspace root: %w", err)

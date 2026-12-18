@@ -1,0 +1,10 @@
+{
+  "app_name": "demo-service",
+  "debug": false,
+  "server": {
+    "host": "127.0.0.1",
+    "port": 8080,
+    "retries": -1,
+    "tls": true
+  }
+}

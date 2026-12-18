@@ -455,6 +455,19 @@ func classifyFormatBytes(data []byte, ext string) *detectedFormat {
 			}
 		}
 
+		if ext == ".ini" || ext == ".cfg" || ext == ".conf" {
+			if schema := inferINISchema(string(trimmed)); schema != nil {
+				return &detectedFormat{
+					Slug:       "ini-document",
+					Title:      "Parse and query structured INI configuration files",
+					SchemaName: "INIDocument",
+					Extension:  ext,
+					Inferred:   schema,
+					Invariants: []string{"Valid UTF-8 INI document supporting [section] headers, # and ; comments, and key=value pairs"},
+				}
+			}
+		}
+
 		// Plain UTF-8 text files (e.g. help captures or logs) are not a structured wire format unless binary.
 		return nil
 	}
@@ -659,4 +672,103 @@ func inferSimpleYAMLSchema(text string) map[string]any {
 		"required":   req,
 		"properties": props,
 	}
+}
+
+func inferINISchema(text string) map[string]any {
+	rootProps := make(map[string]any)
+	sections := make(map[string]map[string]any)
+	curSection := ""
+
+	for _, line := range strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") || strings.HasPrefix(trimmed, ";") {
+			continue
+		}
+		if strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]") {
+			sec := strings.TrimSpace(trimmed[1 : len(trimmed)-1])
+			if sec != "" {
+				curSection = sec
+				if _, exists := sections[curSection]; !exists {
+					sections[curSection] = make(map[string]any)
+				}
+			}
+			continue
+		}
+		key, val, ok := strings.Cut(trimmed, "=")
+		if !ok {
+			continue
+		}
+		key = strings.TrimSpace(key)
+		val = strings.TrimSpace(val)
+		if key == "" {
+			continue
+		}
+		typ := inferINIScalarType(val)
+		if curSection == "" {
+			rootProps[key] = map[string]any{"type": typ}
+		} else {
+			sections[curSection][key] = map[string]any{"type": typ}
+		}
+	}
+
+	for sec, props := range sections {
+		secKeys := make([]string, 0, len(props))
+		for k := range props {
+			secKeys = append(secKeys, k)
+		}
+		sort.Strings(secKeys)
+		req := make([]any, 0, len(secKeys))
+		for _, k := range secKeys {
+			req = append(req, k)
+		}
+		rootProps[sec] = map[string]any{
+			"type":       "object",
+			"required":   req,
+			"properties": props,
+		}
+	}
+
+	if len(rootProps) == 0 {
+		return nil
+	}
+	topKeys := make([]string, 0, len(rootProps))
+	for k := range rootProps {
+		topKeys = append(topKeys, k)
+	}
+	sort.Strings(topKeys)
+	req := make([]any, 0, len(topKeys))
+	for _, k := range topKeys {
+		req = append(req, k)
+	}
+	return map[string]any{
+		"type":       "object",
+		"required":   req,
+		"properties": rootProps,
+	}
+}
+
+func inferINIScalarType(val string) string {
+	lower := strings.ToLower(strings.TrimSpace(val))
+	if lower == "true" || lower == "false" {
+		return "boolean"
+	}
+	if len(lower) > 0 {
+		allDigits := true
+		start := 0
+		if lower[0] == '-' || lower[0] == '+' {
+			start = 1
+		}
+		if start < len(lower) {
+			for i := start; i < len(lower); i++ {
+				if lower[i] < '0' || lower[i] > '9' {
+					allDigits = false
+					break
+				}
+			}
+			if allDigits {
+				return "integer"
+			}
+		}
+	}
+	return "string"
 }

@@ -1,0 +1,82 @@
+{
+  "schema_version": "lysis.feature-inventory.v1",
+  "run_id": "lysis-bench-ini-tier1",
+  "target_classification": {
+    "primary_kind": "cli_tui",
+    "secondary_kinds": [
+      "file_format_protocol"
+    ],
+    "observed_surfaces": {
+      "cli_commands": 3,
+      "file_formats": 1,
+      "exit_codes": 3
+    }
+  },
+  "features": [
+    {
+      "id": "FEAT-0001",
+      "slug": "ini-parser-and-json-conversion",
+      "title": "Parse INI sections, comments, and typed scalars into canonical JSON",
+      "category": "data-format",
+      "surface_refs": [
+        "cli:convert",
+        "cli:--format",
+        "format:ini-document"
+      ],
+      "evidence_kinds": [
+        "dynamic_cli_probe",
+        "format_corpus"
+      ],
+      "confidence": 0.99,
+      "parity_decision": "must-have",
+      "dependencies": [],
+      "conformance_test_ids": [
+        "CONF-0001",
+        "CONF-0004"
+      ]
+    },
+    {
+      "id": "FEAT-0002",
+      "slug": "ini-key-query",
+      "title": "Query individual section.key and global entries with deterministic missing-key errors",
+      "category": "cli",
+      "surface_refs": [
+        "cli:query",
+        "cli:--get"
+      ],
+      "evidence_kinds": [
+        "dynamic_cli_probe"
+      ],
+      "confidence": 0.99,
+      "parity_decision": "must-have",
+      "dependencies": [
+        "FEAT-0001"
+      ],
+      "conformance_test_ids": [
+        "CONF-0002",
+        "CONF-0003"
+      ]
+    },
+    {
+      "id": "FEAT-0003",
+      "slug": "ini-strict-validation",
+      "title": "Validate INI syntax strictly and reject malformed sections or duplicate keys",
+      "category": "validation",
+      "surface_refs": [
+        "cli:validate",
+        "cli:--strict"
+      ],
+      "evidence_kinds": [
+        "dynamic_cli_probe"
+      ],
+      "confidence": 0.98,
+      "parity_decision": "must-have",
+      "dependencies": [
+        "FEAT-0001"
+      ],
+      "conformance_test_ids": [
+        "CONF-0005"
+      ]
+    }
+  ]
+}

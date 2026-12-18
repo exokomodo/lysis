@@ -1,0 +1,129 @@
+{
+  "schema_version": "lysis.conformance-manifest.v1",
+  "run_id": "lysis-bench-ini-tier1",
+  "oracle_modes_supported": [
+    "golden_fixture",
+    "live_oracle_proxy"
+  ],
+  "normalizers": {
+    "canonical_json": {
+      "kind": "json_canonicalize"
+    }
+  },
+  "tests": [
+    {
+      "id": "CONF-0001",
+      "feature_id": "FEAT-0001",
+      "priority": "required",
+      "oracle_mode": "golden_fixture",
+      "runner": "cli",
+      "input": {
+        "args": [
+          "--strict",
+          "--format",
+          "json",
+          "{FIXTURES}/fixtures/in/valid.ini"
+        ],
+        "env": {}
+      },
+      "expected": {
+        "exit_code": 0,
+        "stdout_fixture": "fixtures/out/valid.json",
+        "stderr_empty": true
+      },
+      "normalizers": [
+        "canonical_json"
+      ],
+      "timeout_ms": 5000
+    },
+    {
+      "id": "CONF-0002",
+      "feature_id": "FEAT-0002",
+      "priority": "required",
+      "oracle_mode": "golden_fixture",
+      "runner": "cli",
+      "input": {
+        "args": [
+          "--get",
+          "server.port",
+          "{FIXTURES}/fixtures/in/valid.ini"
+        ],
+        "env": {}
+      },
+      "expected": {
+        "exit_code": 0,
+        "stdout": "8080\n",
+        "stderr_empty": true
+      },
+      "normalizers": [],
+      "timeout_ms": 5000
+    },
+    {
+      "id": "CONF-0003",
+      "feature_id": "FEAT-0002",
+      "priority": "required",
+      "oracle_mode": "golden_fixture",
+      "runner": "cli",
+      "input": {
+        "args": [
+          "--get",
+          "server.missing",
+          "{FIXTURES}/fixtures/in/valid.ini"
+        ],
+        "env": {}
+      },
+      "expected": {
+        "exit_code": 3,
+        "stdout": "",
+        "stderr_contains": "ERR_KEY_NOT_FOUND"
+      },
+      "normalizers": [],
+      "timeout_ms": 5000
+    },
+    {
+      "id": "CONF-0004",
+      "feature_id": "FEAT-0001",
+      "priority": "required",
+      "oracle_mode": "live_oracle_proxy",
+      "runner": "cli",
+      "input": {
+        "args": [
+          "convert",
+          "--strict",
+          "--format",
+          "json",
+          "{FIXTURES}/fixtures/in/valid.ini"
+        ],
+        "env": {}
+      },
+      "expected": {},
+      "normalizers": [
+        "canonical_json"
+      ],
+      "timeout_ms": 5000
+    },
+    {
+      "id": "CONF-0005",
+      "feature_id": "FEAT-0003",
+      "priority": "required",
+      "oracle_mode": "golden_fixture",
+      "runner": "cli",
+      "input": {
+        "args": [
+          "--strict",
+          "--format",
+          "json",
+          "{FIXTURES}/fixtures/in/malformed.ini"
+        ],
+        "env": {}
+      },
+      "expected": {
+        "exit_code": 2,
+        "stdout": "",
+        "stderr_contains": "ERR_INI_SYNTAX"
+      },
+      "normalizers": [],
+      "timeout_ms": 5000
+    }
+  ]
+}

@@ -279,6 +279,316 @@ func ScanWorkspace(ws *Workspace) (*ContaminationReport, error) {
 	return report, nil
 }
 
+var sourceTreeSkippedDirs = map[string]bool{
+	".git":         true,
+	"build":        true,
+	"dist":         true,
+	"node_modules": true,
+	"target":       true,
+	".venv":        true,
+	"__pycache__":  true,
+}
+
+// ScanSourceTree executes the deterministic 5-stage Contamination Scanner over a Room B
+// target repository source tree against Room A's corpus without overwriting the Stage 2
+// firewall contamination report.
+func ScanSourceTree(ws *Workspace, targetDir string) (*ContaminationReport, error) {
+	if ws == nil {
+		return nil, errors.New("workspace is required")
+	}
+	if strings.TrimSpace(targetDir) == "" {
+		targetDir = ws.RoomBTargetRepoDir()
+	}
+	absDir, err := filepath.Abs(targetDir)
+	if err != nil {
+		return nil, fmt.Errorf("resolve source tree dir: %w", err)
+	}
+	info, err := os.Stat(absDir)
+	if err != nil {
+		return nil, fmt.Errorf("stat source tree %s: %w", absDir, err)
+	}
+	if !info.IsDir() {
+		return nil, fmt.Errorf("source tree %s is not a directory", absDir)
+	}
+
+	cfg := ws.Config.Scanner.WithDefaults()
+	files, err := collectSourceTreeFiles(absDir)
+	if err != nil {
+		return nil, fmt.Errorf("collect source tree files: %w", err)
+	}
+
+	report := &ContaminationReport{
+		ScannerVersion: ScannerVersion,
+		RunID:          ws.Config.RunID,
+		Mode:           ws.Config.Mode,
+		ScannedAt:      time.Now().UTC().Format(time.RFC3339),
+		FilesScanned:   make([]string, 0, len(files)),
+		Findings:       []Finding{},
+	}
+
+	loadedFiles := make([]bundleFile, 0, len(files))
+	for _, rel := range files {
+		report.FilesScanned = append(report.FilesScanned, rel)
+		abs := filepath.Join(absDir, filepath.FromSlash(rel))
+		data, readErr := os.ReadFile(abs)
+		if readErr != nil {
+			return nil, fmt.Errorf("read source tree file %s: %w", rel, readErr)
+		}
+		bf := bundleFile{
+			RelPath: rel,
+			AbsPath: abs,
+			Data:    data,
+		}
+		if strings.HasSuffix(strings.ToLower(rel), ".json") {
+			var parsed any
+			dec := json.NewDecoder(bytes.NewReader(data))
+			dec.UseNumber()
+			if decErr := dec.Decode(&parsed); decErr == nil {
+				bf.IsJSON = true
+				bf.ParsedJSON = parsed
+			}
+		}
+		loadedFiles = append(loadedFiles, bf)
+	}
+
+	// Stage 4: Build wire constant allowlist from promoted specs (or target repo specs/).
+	allowSourceFiles := loadedFiles
+	if specBytes, readErr := os.ReadFile(filepath.Join(ws.RoomBSpecsDir(), schemas.BehavioralSpecSchema)); readErr == nil {
+		var parsed any
+		dec := json.NewDecoder(bytes.NewReader(specBytes))
+		dec.UseNumber()
+		if decErr := dec.Decode(&parsed); decErr == nil {
+			allowSourceFiles = append([]bundleFile{{
+				RelPath:    schemas.BehavioralSpecSchema,
+				Data:       specBytes,
+				IsJSON:     true,
+				ParsedJSON: parsed,
+			}}, loadedFiles...)
+		}
+	}
+	allowlist, stage4Findings := runStage4WireConstants(allowSourceFiles, cfg)
+
+	// Stage 1: Validate any canonical Lysis specs under specs/ and ban raw source fields in JSON.
+	stage1Findings := runStage1SourceTreeValidation(loadedFiles, ws.Config.Mode)
+
+	// Stage 2: Scan all Room B source & doc files for decompiler symbols, raw assembly, and Room A path leaks.
+	stage2Findings := runStage2SourceTreeLeakDetection(loadedFiles, allowlist)
+
+	// Stage 3: Build Room A corpus and detect canary strings, consecutive token overlap, and Jaccard similarity.
+	corpus, err := buildRoomACorpus(ws, cfg)
+	if err != nil {
+		return nil, fmt.Errorf("build room-a similarity corpus: %w", err)
+	}
+	stage3Findings, maxOverlap, maxJaccard := runStage3SimilarityScan(loadedFiles, corpus, allowlist, cfg)
+
+	// Stage 5: Asset, copyright, and trademark hygiene check.
+	stage5Findings := runStage5AssetAndTrademarkCheck(loadedFiles, cfg)
+
+	report.MaxNgramOverlap = maxOverlap
+	report.MaxJaccard = math.Round(maxJaccard*10000) / 10000
+
+	report.Findings = append(report.Findings, stage1Findings...)
+	report.Findings = append(report.Findings, stage2Findings...)
+	report.Findings = append(report.Findings, stage3Findings...)
+	report.Findings = append(report.Findings, stage4Findings...)
+	report.Findings = append(report.Findings, stage5Findings...)
+
+	sort.SliceStable(report.Findings, func(i, j int) bool {
+		if report.Findings[i].Stage != report.Findings[j].Stage {
+			return report.Findings[i].Stage < report.Findings[j].Stage
+		}
+		if report.Findings[i].File != report.Findings[j].File {
+			return report.Findings[i].File < report.Findings[j].File
+		}
+		if report.Findings[i].JSONPointer != report.Findings[j].JSONPointer {
+			return report.Findings[i].JSONPointer < report.Findings[j].JSONPointer
+		}
+		return report.Findings[i].Line < report.Findings[j].Line
+	})
+
+	stageErrs := make(map[int]int, 5)
+	stageWarns := make(map[int]int, 5)
+	for _, f := range report.Findings {
+		switch f.Severity {
+		case SeverityError:
+			report.Errors++
+			stageErrs[f.Stage]++
+		case SeverityWarning:
+			report.Warnings++
+			stageWarns[f.Stage]++
+		}
+	}
+
+	report.Stages = make([]StageSummary, 0, 5)
+	for s := 1; s <= 5; s++ {
+		report.Stages = append(report.Stages, StageSummary{
+			Stage:    s,
+			Name:     stageNames[s],
+			Passed:   stageErrs[s] == 0,
+			Errors:   stageErrs[s],
+			Warnings: stageWarns[s],
+		})
+	}
+	report.Passed = report.Errors == 0
+	return report, nil
+}
+
+func collectSourceTreeFiles(dir string) ([]string, error) {
+	var files []string
+	err := filepath.WalkDir(dir, func(p string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if d.IsDir() {
+			if p != dir && sourceTreeSkippedDirs[d.Name()] {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		rel, err := filepath.Rel(dir, p)
+		if err != nil {
+			return err
+		}
+		files = append(files, filepath.ToSlash(rel))
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	sort.Strings(files)
+	return files, nil
+}
+
+func runStage1SourceTreeValidation(files []bundleFile, mode schemas.OperatingMode) []Finding {
+	var findings []Finding
+	for _, bf := range files {
+		if !strings.HasSuffix(strings.ToLower(bf.RelPath), ".json") || !bf.IsJSON {
+			continue
+		}
+		if strings.HasPrefix(bf.RelPath, "specs/") && !strings.HasPrefix(bf.RelPath, "specs/fixtures/") {
+			if schemaName := resolveSchemaForFile(bf); schemaName != "" {
+				issues, err := ValidateAgainstSchema(schemaName, bf.Data)
+				if err != nil {
+					findings = append(findings, Finding{
+						Stage:       1,
+						StageName:   stageNames[1],
+						RuleID:      "SCHEMA_ENGINE_ERROR",
+						Severity:    SeverityError,
+						File:        bf.RelPath,
+						JSONPointer: "/",
+						Message:     err.Error(),
+					})
+				}
+				for _, issue := range issues {
+					findings = append(findings, Finding{
+						Stage:       1,
+						StageName:   stageNames[1],
+						RuleID:      "SCHEMA_VIOLATION",
+						Severity:    SeverityError,
+						File:        bf.RelPath,
+						JSONPointer: issue.JSONPointer,
+						Message:     issue.Message,
+					})
+				}
+				if schemaName == schemas.BehavioralSpecSchema && mode == schemas.ModeCleanRoom {
+					if obj, ok := bf.ParsedJSON.(map[string]any); ok {
+						if sanitized, ok := obj["clean_room_sanitized"].(bool); ok && !sanitized {
+							findings = append(findings, Finding{
+								Stage:       1,
+								StageName:   stageNames[1],
+								RuleID:      "UNSANITIZED_SPEC_FLAG",
+								Severity:    SeverityError,
+								File:        bf.RelPath,
+								JSONPointer: "/clean_room_sanitized",
+								Message:     "behavioral-spec.v1.json must set clean_room_sanitized=true in clean-room mode",
+							})
+						}
+					}
+				}
+			}
+		}
+
+		walkJSONObjects(bf.ParsedJSON, nil, func(ptr string, key string, _ any) {
+			if bannedSourceFieldNames[strings.ToLower(key)] {
+				findings = append(findings, Finding{
+					Stage:       1,
+					StageName:   stageNames[1],
+					RuleID:      "BANNED_SOURCE_FIELD",
+					Severity:    SeverityError,
+					File:        bf.RelPath,
+					JSONPointer: ptr,
+					Message:     fmt.Sprintf("banned raw source-code field %q is prohibited in clean-room artifacts", key),
+				})
+			}
+		})
+	}
+	return findings
+}
+
+func runStage2SourceTreeLeakDetection(files []bundleFile, allow wireAllowlist) []Finding {
+	var findings []Finding
+	for _, bf := range files {
+		if bf.IsJSON {
+			walkJSONStrings(bf.ParsedJSON, nil, func(ptr, s string) {
+				if strings.HasPrefix(ptr, "/wire_interoperability_constants/") && allow.contains(s) {
+					return
+				}
+				findings = append(findings, scanSourceTreeTextForLeaks(bf.RelPath, ptr, 0, s)...)
+			})
+			continue
+		}
+		if !isLikelyText(bf.Data) {
+			continue
+		}
+		lines := strings.Split(string(bf.Data), "\n")
+		for idx, line := range lines {
+			findings = append(findings, scanSourceTreeTextForLeaks(bf.RelPath, "", idx+1, line)...)
+		}
+	}
+	return findings
+}
+
+func scanSourceTreeTextForLeaks(file, ptr string, line int, text string) []Finding {
+	var findings []Finding
+	add := func(ruleID, msg, match string) {
+		findings = append(findings, Finding{
+			Stage:       2,
+			StageName:   stageNames[2],
+			RuleID:      ruleID,
+			Severity:    SeverityError,
+			File:        file,
+			JSONPointer: ptr,
+			Line:        line,
+			Message:     msg,
+			Snippet:     truncateSnippet(match, 96),
+		})
+	}
+
+	if m := reGhidraIdiom.FindString(text); m != "" {
+		add("GHIDRA_DECOMPILER_LEAK", fmt.Sprintf("Ghidra decompiler symbol/idiom %q detected", m), m)
+	}
+	if m := reRadareIdiom.FindString(text); m != "" {
+		add("RADARE2_SYMBOL_LEAK", fmt.Sprintf("radare2/disassembler symbol %q detected", m), m)
+	}
+	if m := reAsmInstruction.FindString(text); m != "" {
+		add("ASSEMBLY_LEAK", "raw assembly instruction sequence detected", strings.TrimSpace(m))
+	}
+	if m := rePythonAST.FindString(text); m != "" {
+		add("PYTHON_AST_LEAK", "raw Python AST dump detected", m)
+	}
+	if m := reMinifiedJS.FindString(text); m != "" || isMinifiedJSLine(text) {
+		snippet := m
+		if snippet == "" {
+			snippet = text
+		}
+		add("MINIFIED_JS_LEAK", "minified JavaScript payload detected", snippet)
+	}
+	if m := reRoomAPathLeak.FindString(text); m != "" {
+		add("ROOM_A_PATH_LEAK", "Room A internal directory path leaked into Room B source tree", strings.TrimSpace(m))
+	}
+	return findings
+}
+
 // RunAudit executes ScanWorkspace and records firewall_scan_passed or firewall_scan_failed
 // in the workspace's hash-chained provenance ledger.
 func RunAudit(ws *Workspace) (*ContaminationReport, schemas.ProvenanceAuditEntry, error) {

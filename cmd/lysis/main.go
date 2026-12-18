@@ -10,6 +10,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -23,9 +24,11 @@ import (
 	"github.com/exokomodo/lysis/internal/blueprints"
 	"github.com/exokomodo/lysis/internal/compiler"
 	"github.com/exokomodo/lysis/internal/firewall"
+	lysismcp "github.com/exokomodo/lysis/internal/mcp"
 	"github.com/exokomodo/lysis/internal/oracle"
 	"github.com/exokomodo/lysis/internal/scaffolder"
 	"github.com/exokomodo/lysis/internal/schemas"
+	"github.com/exokomodo/lysis/internal/verify"
 )
 
 var (
@@ -97,9 +100,25 @@ type compileIssuesOutput struct {
 	Expanded *blueprints.GraphMutationResponse `json:"expanded,omitempty"`
 }
 
-var plannedCommandMilestones = map[string]string{
-	"verify": "M3",
-	"mcp":    "M3",
+type verifyCommandOutput struct {
+	Passed       bool                       `json:"passed"`
+	Verification *verify.VerificationReport `json:"verification,omitempty"`
+	Compliance   *verify.ComplianceReport   `json:"compliance,omitempty"`
+}
+
+type multiStringFlag []string
+
+func (m *multiStringFlag) String() string {
+	return strings.Join(*m, ",")
+}
+
+func (m *multiStringFlag) Set(val string) error {
+	for _, tok := range strings.Split(val, ",") {
+		if trimmed := strings.TrimSpace(tok); trimmed != "" {
+			*m = append(*m, trimmed)
+		}
+	}
+	return nil
 }
 
 func main() {
@@ -136,20 +155,15 @@ func runWithLookup(args []string, stdout, stderr io.Writer, lookup adapters.Look
 		return runScaffold(context.Background(), args[1:], stdout, stderr)
 	case "compile-issues":
 		return runCompileIssues(context.Background(), args[1:], stdout, stderr)
+	case "verify":
+		return runVerify(context.Background(), args[1:], stdout, stderr)
 	case "oracle-serve":
 		return runOracleServe(context.Background(), args[1:], stdout, stderr)
+	case "mcp":
+		return runMCP(context.Background(), args[1:], stdout, stderr, lookup)
 	case "verify-audit":
 		return runVerifyAudit(args[1:], stdout, stderr)
 	default:
-		if milestone, planned := plannedCommandMilestones[args[0]]; planned {
-			_, _ = fmt.Fprintf(
-				stderr,
-				"lysis %q is scheduled for %s (see exokomodo/workspace Design 0003)\n",
-				args[0],
-				milestone,
-			)
-			return 2
-		}
 		_, _ = fmt.Fprintf(stderr, "unknown command %q\n\n", args[0])
 		printUsage(stderr)
 		return 2
@@ -830,6 +844,166 @@ func runVerifyAudit(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
+func runVerify(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("verify", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	dir := fs.String("dir", ".", "workspace root directory")
+	candidate := fs.String("candidate", "", "candidate binary or command to verify against conformance-manifest.v1.json")
+	issueID := fs.String("issue", "", "filter conformance tests by compiled issue ID (e.g. ISS-0001)")
+	var testIDs multiStringFlag
+	fs.Var(&testIDs, "test", "conformance test ID(s) to execute (comma-separated or repeatable)")
+	oracleURL := fs.String("oracle-url", "", "Black-Box Oracle Proxy loopback HTTP URL (e.g. http://127.0.0.1:8787)")
+	oracleSocket := fs.String("oracle-socket", "", "Black-Box Oracle Proxy Unix socket path")
+	compliance := fs.Bool("compliance", false, "run final Stage 5 clean-room, MIT-0, CODEOWNERS, DCO, and provenance compliance audit")
+	asJSON := fs.Bool("json", false, "emit structured JSON verification report")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+
+	root := strings.TrimSpace(*dir)
+	if fs.NArg() > 0 && root == "." {
+		root = fs.Arg(0)
+	}
+
+	ws, err := firewall.LoadWorkspace(root)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "verify error: %v\n", err)
+		return 1
+	}
+
+	wantDiff := strings.TrimSpace(*candidate) != ""
+	if !wantDiff && !*compliance {
+		_, _ = fmt.Fprintln(stderr, "verify error: pass --candidate <cmd> and/or --compliance")
+		return 2
+	}
+
+	out := verifyCommandOutput{Passed: true}
+
+	if wantDiff {
+		rep, vErr := verify.Verify(ctx, verify.VerifyOptions{
+			Workspace:    ws,
+			Candidate:    *candidate,
+			IssueID:      *issueID,
+			TestIDs:      testIDs,
+			OracleURL:    *oracleURL,
+			OracleSocket: *oracleSocket,
+		})
+		if vErr != nil {
+			_, _ = fmt.Fprintf(stderr, "verify error: %v\n", vErr)
+			return 1
+		}
+		out.Verification = rep
+		if !rep.Passed {
+			out.Passed = false
+		}
+	}
+
+	if *compliance {
+		compRep, cErr := verify.RunComplianceAudit(ctx, verify.ComplianceOptions{
+			Workspace:        ws,
+			AppendAuditEntry: true,
+		})
+		if cErr != nil {
+			_, _ = fmt.Fprintf(stderr, "verify compliance error: %v\n", cErr)
+			return 1
+		}
+		out.Compliance = compRep
+		if !compRep.Passed {
+			out.Passed = false
+		}
+	}
+
+	if *asJSON {
+		if code := writeJSON(stdout, stderr, out); code != 0 {
+			return code
+		}
+	} else {
+		printVerifyText(stdout, out)
+	}
+
+	if !out.Passed {
+		return 1
+	}
+	return 0
+}
+
+func printVerifyText(w io.Writer, out verifyCommandOutput) {
+	if out.Verification != nil {
+		status := "PASSED"
+		if !out.Verification.Passed {
+			status = "FAILED"
+		}
+		_, _ = fmt.Fprintf(
+			w,
+			"conformance_verify: %s (%d/%d passed, transport=%s)\n",
+			status,
+			out.Verification.PassedCount,
+			out.Verification.Total,
+			out.Verification.Transport,
+		)
+		for _, d := range out.Verification.Diagnostics {
+			tag := "PASS"
+			if !d.Passed {
+				tag = "FAIL"
+			}
+			_, _ = fmt.Fprintf(w, "  [%s] %s (%s, exit=%d)\n", tag, d.TestID, d.OracleMode, d.ActualExitCode)
+			for _, diff := range d.DiffSummary {
+				_, _ = fmt.Fprintf(w, "    - %s\n", diff)
+			}
+		}
+	}
+	if out.Compliance != nil {
+		status := "PASSED"
+		if !out.Compliance.Passed {
+			status = "FAILED"
+		}
+		_, _ = fmt.Fprintf(w, "compliance_audit: %s (branch=%s, provenance_entries=%d)\n", status, out.Compliance.Branch, out.Compliance.ProvenanceEntries)
+		for _, c := range out.Compliance.Checks {
+			tag := "PASS"
+			if !c.Passed {
+				tag = "FAIL"
+			}
+			_, _ = fmt.Fprintf(w, "  [%s] %s: %s\n", tag, c.Name, c.Message)
+		}
+	}
+}
+
+func runMCP(parentCtx context.Context, args []string, stdout, stderr io.Writer, lookup adapters.LookupFunc) int {
+	fs := flag.NewFlagSet("mcp", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	workspaceDir := fs.String("workspace", "", "default Lysis workspace root directory")
+	httpAddr := fs.String("http", "", "serve MCP over Streamable HTTP at <addr>/mcp instead of stdio")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+
+	srv := lysismcp.New(lysismcp.Options{
+		Version:          version,
+		DefaultWorkspace: strings.TrimSpace(*workspaceDir),
+		Lookup:           lookup,
+	})
+
+	ctx, stop := signal.NotifyContext(parentCtx, os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	if addr := strings.TrimSpace(*httpAddr); addr != "" {
+		err := srv.ListenAndServeHTTP(ctx, addr, func(bound net.Addr) {
+			_, _ = fmt.Fprintf(stdout, "lysis mcp listening on http://%s/mcp\n", bound.String())
+		})
+		if err != nil && !errors.Is(err, context.Canceled) {
+			_, _ = fmt.Fprintf(stderr, "mcp http error: %v\n", err)
+			return 1
+		}
+		return 0
+	}
+
+	if err := srv.RunStdio(ctx); err != nil && !errors.Is(err, context.Canceled) {
+		_, _ = fmt.Fprintf(stderr, "mcp stdio error: %v\n", err)
+		return 1
+	}
+	return 0
+}
+
 func runOracleServe(parentCtx context.Context, args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("oracle-serve", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -964,7 +1138,7 @@ func printUsage(w io.Writer) {
 	_, _ = fmt.Fprintln(w, "Usage:")
 	_, _ = fmt.Fprintln(w, "  lysis <command> [flags]")
 	_, _ = fmt.Fprintln(w)
-	_, _ = fmt.Fprintln(w, "Commands (M0-M2):")
+	_, _ = fmt.Fprintln(w, "Commands:")
 	_, _ = fmt.Fprintln(w, "  version         Print binary version and Go runtime metadata (--json)")
 	_, _ = fmt.Fprintln(w, "  doctor          Probe Organon, external RE tools, and embedded v1 schemas (--json)")
 	_, _ = fmt.Fprintln(w, "  init            Initialize an isolated Room A / Firewall / Room B workspace")
@@ -974,10 +1148,8 @@ func printUsage(w io.Writer) {
 	_, _ = fmt.Fprintln(w, "  verify-audit    Verify the SHA-256 hash chain of provenance-audit.v1.jsonl")
 	_, _ = fmt.Fprintln(w, "  scaffold        Scaffold a clean-room target repo via exokomodo/templates")
 	_, _ = fmt.Fprintln(w, "  compile-issues  Compile promoted specs into local Room B issues and stage5-expand.json")
+	_, _ = fmt.Fprintln(w, "  verify          Run differential conformance verification and/or Stage 5 compliance audit")
 	_, _ = fmt.Fprintln(w, "  oracle-serve    Start the isolated Black-Box Oracle Proxy server (HTTP or Unix socket)")
+	_, _ = fmt.Fprintln(w, "  mcp             Start the thin Lysis MCP helper server (stdio or --http Streamable HTTP)")
 	_, _ = fmt.Fprintln(w, "  help            Show this help message")
-	_, _ = fmt.Fprintln(w)
-	_, _ = fmt.Fprintln(w, "Planned Commands (M3):")
-	_, _ = fmt.Fprintln(w, "  verify          Run differential conformance verification against golden fixtures or Oracle Proxy (M3)")
-	_, _ = fmt.Fprintln(w, "  mcp             Start the thin Lysis MCP helper server (M3)")
 }

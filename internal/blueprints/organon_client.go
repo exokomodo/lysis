@@ -199,6 +199,42 @@ func (c *OrganonClient) GraphStatus(ctx context.Context, runID string) (map[stri
 	return resp, nil
 }
 
+// GraphNextWork queries ranked runnable nodes filtered by compartment, session, and capabilities.
+func (c *OrganonClient) GraphNextWork(ctx context.Context, req GraphNextWorkRequest) (*GraphNextWorkResponse, error) {
+	var resp GraphNextWorkResponse
+	if err := c.Invoke(ctx, "graph_next_work", req, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+// NodeHeartbeat extends an active lease on an in_progress node.
+func (c *OrganonClient) NodeHeartbeat(ctx context.Context, req NodeHeartbeatRequest) (*NodeHeartbeatResponse, error) {
+	var resp NodeHeartbeatResponse
+	if err := c.Invoke(ctx, "node_heartbeat", req, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+// NodeProgress reports incremental progress and artifacts for a leased node.
+func (c *OrganonClient) NodeProgress(ctx context.Context, req NodeProgressRequest) (*NodeProgressResponse, error) {
+	var resp NodeProgressResponse
+	if err := c.Invoke(ctx, "node_progress", req, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+// NodeFail marks a leased node failed with structured diagnostics, triggering bounded on_fail cycles or escalation gates.
+func (c *OrganonClient) NodeFail(ctx context.Context, req NodeFailRequest) (*NodeFailResponse, error) {
+	var resp NodeFailResponse
+	if err := c.Invoke(ctx, "node_fail", req, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
 func parseOrganonError(stderr, stdout []byte) *OrganonError {
 	for _, candidate := range [][]byte{stdout, stderr} {
 		trimmed := bytes.TrimSpace(candidate)

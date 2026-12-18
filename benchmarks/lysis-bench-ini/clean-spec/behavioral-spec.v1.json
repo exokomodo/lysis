@@ -1,0 +1,107 @@
+{
+  "schema_version": "lysis.behavioral-spec.v1",
+  "run_id": "lysis-bench-ini-tier1",
+  "clean_room_sanitized": true,
+  "wire_interoperability_constants": [
+    {
+      "name": "flag_strict",
+      "value": "--strict",
+      "justification": "CLI flag enabling strict INI syntax validation"
+    },
+    {
+      "name": "flag_get",
+      "value": "--get",
+      "justification": "CLI flag querying a single section.key or top-level key"
+    },
+    {
+      "name": "flag_format",
+      "value": "--format",
+      "justification": "CLI flag selecting json or raw output encoding"
+    },
+    {
+      "name": "err_key_not_found",
+      "value": "ERR_KEY_NOT_FOUND",
+      "justification": "Wire stderr token for missing INI keys"
+    },
+    {
+      "name": "err_ini_syntax",
+      "value": "ERR_INI_SYNTAX",
+      "justification": "Wire stderr prefix for strict INI syntax failures"
+    }
+  ],
+  "data_schemas": {
+    "INIDocument": {
+      "type": "object",
+      "additionalProperties": true
+    }
+  },
+  "state_machines": [],
+  "interfaces": [
+    {
+      "id": "IF-CLI-CONVERT",
+      "kind": "cli_subcommand",
+      "command": "convert",
+      "flags": [
+        {
+          "name": "--strict",
+          "type": "bool",
+          "default": false,
+          "description": "Reject malformed syntax and duplicate keys"
+        },
+        {
+          "name": "--format",
+          "type": "string",
+          "default": "json",
+          "description": "Output serialization format (json)"
+        }
+      ],
+      "exit_codes": {
+        "0": "INI document converted to JSON",
+        "2": "Invalid CLI flags or strict syntax error",
+        "3": "Input file unreadable or missing"
+      },
+      "invariants": [
+        "Coerces unquoted true/false to JSON booleans and base-10 integers to JSON numbers",
+        "Ignores # and ; full-line and whitespace-preceded inline comments"
+      ]
+    },
+    {
+      "id": "IF-CLI-QUERY",
+      "kind": "cli_subcommand",
+      "command": "query",
+      "flags": [
+        {
+          "name": "--get",
+          "type": "string",
+          "description": "Dot-separated section.key or global key to query"
+        },
+        {
+          "name": "--format",
+          "type": "string",
+          "default": "raw",
+          "description": "Scalar output format (raw or json)"
+        }
+      ],
+      "exit_codes": {
+        "0": "Key resolved and written to stdout",
+        "2": "Invalid CLI flags or strict syntax error",
+        "3": "Input file unreadable or key not found"
+      },
+      "invariants": [
+        "Prints ERR_KEY_NOT_FOUND to stderr and exits 3 when the requested key is absent"
+      ]
+    }
+  ],
+  "user_journeys": [
+    {
+      "id": "CUJ-0001",
+      "actor": "CLI Operator",
+      "trigger": "Converts a sectioned INI file with typed values into canonical JSON",
+      "steps": [
+        "Invoke convert --strict --format json on a valid INI file",
+        "Observe canonical JSON output on stdout with exit code 0"
+      ],
+      "expected_outcome": "Emits typed JSON object representing all global and sectioned keys"
+    }
+  ]
+}
