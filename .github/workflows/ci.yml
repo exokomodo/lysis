@@ -34,8 +34,25 @@ jobs:
       - name: Download dependencies
         run: make deps
 
-      - name: Build
-        run: make build
+      - name: Build static binary (CGO_ENABLED=0)
+        run: CGO_ENABLED=0 make build
 
-      - name: Test
-        run: make test
+      - name: Run Go tests (-race)
+        run: GOTOOLCHAIN=go1.25.0+auto go test -count=1 -race ./...
+
+      - name: Lint (golangci-lint)
+        run: make check
+
+      - name: Validate Python adapter bridges
+        run: python3 -m py_compile adapters/*.py
+
+      - name: Cross-compile static check (linux/amd64, windows/amd64, darwin/arm64)
+        run: |
+          set -euo pipefail
+          for target in linux/amd64 windows/amd64 darwin/arm64; do
+            GOOS="${target%/*}"
+            GOARCH="${target#*/}"
+            echo "Cross-compiling lysis for ${GOOS}/${GOARCH}..."
+            GOTOOLCHAIN=go1.25.0+auto CGO_ENABLED=0 GOOS="${GOOS}" GOARCH="${GOARCH}" \
+              go build -o /dev/null ./cmd/lysis
+          done

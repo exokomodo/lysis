@@ -3,10 +3,10 @@ package adapters
 import (
 	"bytes"
 	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash"
 	"os"
 	"path/filepath"
 	"slices"
@@ -26,17 +26,46 @@ type SanitizedBundleResult struct {
 	WrittenFiles        []string                    `json:"written_files"`
 }
 
+func addTrimmedToSet(set map[string]struct{}, items []string) {
+	for _, v := range items {
+		if trimmed := strings.TrimSpace(v); trimmed != "" {
+			set[trimmed] = struct{}{}
+		}
+	}
+}
+
+func sortedSetKeys(set map[string]struct{}) []string {
+	if len(set) == 0 {
+		return []string{}
+	}
+	out := make([]string, 0, len(set))
+	for k := range set {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+
 // ReduceFeatureInventory deterministically merges Stage 2 feature fragments by canonical slug,
 // unions surface_refs and evidence_kinds, retains highest confidence, and re-numbers IDs
 // canonically (FEAT-0001..N). It returns the reduced FeatureInventory and an oldID->newID map.
 func ReduceFeatureInventory(runID string, inventory SurfaceInventory, fragments []AnalysisFragment) (schemas.FeatureInventory, map[string]string) {
 	type mergedFeat struct {
-		feat   schemas.Feature
-		oldIDs []string
+		feat               schemas.Feature
+		oldIDs             map[string]struct{}
+		surfaceRefs        map[string]struct{}
+		evidenceKinds      map[string]struct{}
+		dependencies       map[string]struct{}
+		conformanceTestIDs map[string]struct{}
 	}
 
-	bySlug := make(map[string]*mergedFeat)
-	oldIDToSlug := make(map[string]string)
+	totalFeats := 0
+	for _, frag := range fragments {
+		totalFeats += len(frag.Features)
+	}
+
+	bySlug := make(map[string]*mergedFeat, totalFeats)
+	oldIDToSlug := make(map[string]string, totalFeats)
 
 	for _, frag := range fragments {
 		for _, f := range frag.Features {
@@ -61,19 +90,27 @@ func ReduceFeatureInventory(runID string, inventory SurfaceInventory, fragments 
 				if cloned.ParityDecision == "" {
 					cloned.ParityDecision = "must-have"
 				}
-				cloned.SurfaceRefs = dedupeStrings(cloned.SurfaceRefs)
-				cloned.EvidenceKinds = dedupeStrings(cloned.EvidenceKinds)
-				cloned.Dependencies = dedupeStrings(cloned.Dependencies)
-				cloned.ConformanceTestIDs = dedupeStrings(cloned.ConformanceTestIDs)
-				bySlug[slug] = &mergedFeat{
-					feat:   cloned,
-					oldIDs: []string{f.ID},
+				mf := &mergedFeat{
+					feat:               cloned,
+					oldIDs:             make(map[string]struct{}, 2),
+					surfaceRefs:        make(map[string]struct{}, len(f.SurfaceRefs)),
+					evidenceKinds:      make(map[string]struct{}, len(f.EvidenceKinds)),
+					dependencies:       make(map[string]struct{}, len(f.Dependencies)),
+					conformanceTestIDs: make(map[string]struct{}, len(f.ConformanceTestIDs)),
 				}
+				if f.ID != "" {
+					mf.oldIDs[f.ID] = struct{}{}
+				}
+				addTrimmedToSet(mf.surfaceRefs, f.SurfaceRefs)
+				addTrimmedToSet(mf.evidenceKinds, f.EvidenceKinds)
+				addTrimmedToSet(mf.dependencies, f.Dependencies)
+				addTrimmedToSet(mf.conformanceTestIDs, f.ConformanceTestIDs)
+				bySlug[slug] = mf
 				continue
 			}
 
-			if f.ID != "" && !slices.Contains(cur.oldIDs, f.ID) {
-				cur.oldIDs = append(cur.oldIDs, f.ID)
+			if f.ID != "" {
+				cur.oldIDs[f.ID] = struct{}{}
 			}
 			if f.Confidence > cur.feat.Confidence {
 				cur.feat.Confidence = f.Confidence
@@ -84,10 +121,10 @@ func ReduceFeatureInventory(runID string, inventory SurfaceInventory, fragments 
 			if cur.feat.ParityDecision == "undecided" && f.ParityDecision != "" && f.ParityDecision != "undecided" {
 				cur.feat.ParityDecision = f.ParityDecision
 			}
-			cur.feat.SurfaceRefs = dedupeStrings(append(cur.feat.SurfaceRefs, f.SurfaceRefs...))
-			cur.feat.EvidenceKinds = dedupeStrings(append(cur.feat.EvidenceKinds, f.EvidenceKinds...))
-			cur.feat.Dependencies = dedupeStrings(append(cur.feat.Dependencies, f.Dependencies...))
-			cur.feat.ConformanceTestIDs = dedupeStrings(append(cur.feat.ConformanceTestIDs, f.ConformanceTestIDs...))
+			addTrimmedToSet(cur.surfaceRefs, f.SurfaceRefs)
+			addTrimmedToSet(cur.evidenceKinds, f.EvidenceKinds)
+			addTrimmedToSet(cur.dependencies, f.Dependencies)
+			addTrimmedToSet(cur.conformanceTestIDs, f.ConformanceTestIDs)
 		}
 	}
 
@@ -98,11 +135,11 @@ func ReduceFeatureInventory(runID string, inventory SurfaceInventory, fragments 
 	sort.Strings(slugs)
 
 	slugToCanonicalID := make(map[string]string, len(slugs))
-	oldIDToCanonicalID := make(map[string]string)
+	oldIDToCanonicalID := make(map[string]string, len(oldIDToSlug))
 	for i, slug := range slugs {
 		canonID := fmt.Sprintf("FEAT-%04d", i+1)
 		slugToCanonicalID[slug] = canonID
-		for _, oldID := range bySlug[slug].oldIDs {
+		for oldID := range bySlug[slug].oldIDs {
 			if oldID != "" {
 				oldIDToCanonicalID[oldID] = canonID
 			}
@@ -114,26 +151,24 @@ func ReduceFeatureInventory(runID string, inventory SurfaceInventory, fragments 
 		mf := bySlug[slug]
 		feat := mf.feat
 		feat.ID = slugToCanonicalID[slug]
+		feat.SurfaceRefs = sortedSetKeys(mf.surfaceRefs)
+		feat.EvidenceKinds = sortedSetKeys(mf.evidenceKinds)
+		feat.ConformanceTestIDs = sortedSetKeys(mf.conformanceTestIDs)
 
-		remappedDeps := make([]string, 0, len(feat.Dependencies))
-		for _, dep := range feat.Dependencies {
-			if targetSlug, ok := oldIDToSlug[dep]; ok {
-				if canonDep, ok2 := slugToCanonicalID[targetSlug]; ok2 && canonDep != feat.ID {
-					remappedDeps = append(remappedDeps, canonDep)
+		if len(mf.dependencies) == 0 {
+			feat.Dependencies = []string{}
+		} else {
+			remappedSet := make(map[string]struct{}, len(mf.dependencies))
+			for dep := range mf.dependencies {
+				if targetSlug, ok := oldIDToSlug[dep]; ok {
+					if canonDep, ok2 := slugToCanonicalID[targetSlug]; ok2 && canonDep != feat.ID {
+						remappedSet[canonDep] = struct{}{}
+					}
+				} else if canonDep, ok := oldIDToCanonicalID[dep]; ok && canonDep != feat.ID {
+					remappedSet[canonDep] = struct{}{}
 				}
-			} else if canonDep, ok := oldIDToCanonicalID[dep]; ok && canonDep != feat.ID {
-				remappedDeps = append(remappedDeps, canonDep)
 			}
-		}
-		feat.Dependencies = dedupeStrings(remappedDeps)
-		if feat.SurfaceRefs == nil {
-			feat.SurfaceRefs = []string{}
-		}
-		if feat.EvidenceKinds == nil {
-			feat.EvidenceKinds = []string{}
-		}
-		if feat.ConformanceTestIDs == nil {
-			feat.ConformanceTestIDs = []string{}
+			feat.Dependencies = sortedSetKeys(remappedSet)
 		}
 		features = append(features, feat)
 	}
@@ -151,7 +186,11 @@ func ReduceFeatureInventory(runID string, inventory SurfaceInventory, fragments 
 // ReduceSchemas merges observed data/protocol schemas deterministically across fragments,
 // recording conflicting field types in the returned ambiguities slice.
 func ReduceSchemas(fragments []AnalysisFragment) (map[string]map[string]any, []string) {
-	merged := make(map[string]map[string]any)
+	totalSchemas := 0
+	for _, frag := range fragments {
+		totalSchemas += len(frag.DataSchemas)
+	}
+	merged := make(map[string]map[string]any, totalSchemas)
 	var conflicts []string
 
 	// Sort fragments deterministically by adapter name before reducing.
@@ -162,6 +201,9 @@ func ReduceSchemas(fragments []AnalysisFragment) (map[string]map[string]any, []s
 	})
 
 	for _, frag := range sortedFrags {
+		if len(frag.DataSchemas) == 0 {
+			continue
+		}
 		names := make([]string, 0, len(frag.DataSchemas))
 		for name := range frag.DataSchemas {
 			names = append(names, name)
@@ -171,8 +213,7 @@ func ReduceSchemas(fragments []AnalysisFragment) (map[string]map[string]any, []s
 		for _, name := range names {
 			incoming := frag.DataSchemas[name]
 			if existing, ok := merged[name]; ok {
-				combined, fieldConflicts := mergeSchemaObjects(name, existing, incoming)
-				merged[name] = combined
+				fieldConflicts := mergeSchemaObjectsInPlace(name, existing, incoming)
 				conflicts = append(conflicts, fieldConflicts...)
 			} else {
 				merged[name] = cloneJSONMap(incoming)
@@ -184,21 +225,29 @@ func ReduceSchemas(fragments []AnalysisFragment) (map[string]map[string]any, []s
 
 func mergeSchemaObjects(schemaName string, a, b map[string]any) (map[string]any, []string) {
 	out := cloneJSONMap(a)
+	if out == nil {
+		out = make(map[string]any, len(b))
+	}
+	conflicts := mergeSchemaObjectsInPlace(schemaName, out, b)
+	return out, conflicts
+}
+
+func mergeSchemaObjectsInPlace(schemaName string, dst, src map[string]any) []string {
 	var conflicts []string
 
-	typeA, _ := a["type"].(string)
-	typeB, _ := b["type"].(string)
+	typeA, _ := dst["type"].(string)
+	typeB, _ := src["type"].(string)
 	if typeA != "" && typeB != "" && typeA != typeB {
 		conflicts = append(conflicts, fmt.Sprintf("schema %s top-level type conflict: %s vs %s", schemaName, typeA, typeB))
 	} else if typeA == "" && typeB != "" {
-		out["type"] = typeB
+		dst["type"] = typeB
 	}
 
-	propsA, _ := out["properties"].(map[string]any)
-	propsB, _ := b["properties"].(map[string]any)
+	propsA, _ := dst["properties"].(map[string]any)
+	propsB, _ := src["properties"].(map[string]any)
 	if len(propsB) > 0 {
 		if propsA == nil {
-			propsA = make(map[string]any)
+			propsA = make(map[string]any, len(propsB))
 		}
 		keys := make([]string, 0, len(propsB))
 		for k := range propsB {
@@ -216,8 +265,7 @@ func mergeSchemaObjects(schemaName string, a, b map[string]any) (map[string]any,
 					if at != "" && bt != "" && at != bt {
 						conflicts = append(conflicts, fmt.Sprintf("schema %s property %q type conflict: %s vs %s", schemaName, k, at, bt))
 					} else {
-						mergedProp, subConflicts := mergeSchemaObjects(schemaName+"."+k, am, bm)
-						propsA[k] = mergedProp
+						subConflicts := mergeSchemaObjectsInPlace(schemaName+"."+k, am, bm)
 						conflicts = append(conflicts, subConflicts...)
 					}
 				}
@@ -225,21 +273,21 @@ func mergeSchemaObjects(schemaName string, a, b map[string]any) (map[string]any,
 				propsA[k] = cloneJSONValue(bv)
 			}
 		}
-		out["properties"] = propsA
+		dst["properties"] = propsA
 	}
 
-	reqA := stringSliceFromInterface(out["required"])
-	reqB := stringSliceFromInterface(b["required"])
-	if len(reqA) > 0 || len(reqB) > 0 {
+	reqB := stringSliceFromInterface(src["required"])
+	if len(reqB) > 0 {
+		reqA := stringSliceFromInterface(dst["required"])
 		combinedReq := dedupeStrings(append(reqA, reqB...))
 		reqAny := make([]any, len(combinedReq))
 		for i, r := range combinedReq {
 			reqAny[i] = r
 		}
-		out["required"] = reqAny
+		dst["required"] = reqAny
 	}
 
-	return out, conflicts
+	return conflicts
 }
 
 // ReduceConformanceCases deduplicates conformance tests by (feature_id, runner, canonical input digest),
@@ -252,27 +300,27 @@ func ReduceConformanceCases(
 ) schemas.ConformanceManifest {
 	// Map adapter+oldID -> canonical feature ID as well as raw oldID -> canonical feature ID.
 	validFeatIDs := make(map[string]bool, len(inventory.Features))
+	slugToCanon := make(map[string]string, len(inventory.Features))
 	for _, f := range inventory.Features {
 		validFeatIDs[f.ID] = true
+		slugToCanon[f.Slug] = f.ID
 	}
 	fallbackFeatID := ""
 	if len(inventory.Features) > 0 {
 		fallbackFeatID = inventory.Features[0].ID
 	}
 
-	// Track per-fragment old feature ID -> canonical ID to avoid collisions when multiple
-	// adapters each emit local FEAT-0001 for different slugs.
-	slugToCanon := make(map[string]string, len(inventory.Features))
-	for _, f := range inventory.Features {
-		slugToCanon[f.Slug] = f.ID
+	totalTests := 0
+	for _, frag := range fragments {
+		totalTests += len(frag.ConformanceTests)
 	}
 
 	type dedupEntry struct {
-		key  string
+		key  [32]byte
 		test schemas.ConformanceTest
 	}
-	seen := make(map[string]bool)
-	entries := make([]dedupEntry, 0)
+	seen := make(map[[32]byte]struct{}, totalTests)
+	entries := make([]dedupEntry, 0, totalTests)
 
 	sortedFrags := make([]AnalysisFragment, len(fragments))
 	copy(sortedFrags, fragments)
@@ -280,6 +328,7 @@ func ReduceConformanceCases(
 		return sortedFrags[i].Adapter < sortedFrags[j].Adapter
 	})
 
+	hasher := sha256.New()
 	for _, frag := range sortedFrags {
 		localOldToCanon := make(map[string]string, len(frag.Features))
 		for _, f := range frag.Features {
@@ -330,11 +379,11 @@ func ReduceConformanceCases(
 				cloned.TimeoutMS = 5000
 			}
 
-			dedupKey := conformanceDedupKey(cloned)
-			if seen[dedupKey] {
+			dedupKey := conformanceDedupKey(hasher, cloned)
+			if _, dup := seen[dedupKey]; dup {
 				continue
 			}
-			seen[dedupKey] = true
+			seen[dedupKey] = struct{}{}
 			entries = append(entries, dedupEntry{key: dedupKey, test: cloned})
 		}
 	}
@@ -346,12 +395,12 @@ func ReduceConformanceCases(
 		if entries[i].test.Runner != entries[j].test.Runner {
 			return entries[i].test.Runner < entries[j].test.Runner
 		}
-		return entries[i].key < entries[j].key
+		return bytes.Compare(entries[i].key[:], entries[j].key[:]) < 0
 	})
 
 	tests := make([]schemas.ConformanceTest, 0, len(entries))
-	testsByFeature := make(map[string][]string)
-	modesSet := make(map[string]bool)
+	testsByFeature := make(map[string][]string, len(inventory.Features))
+	modesSet := make(map[string]bool, 4)
 	for i, entry := range entries {
 		tc := entry.test
 		tc.ID = fmt.Sprintf("CONF-%04d", i+1)
@@ -409,7 +458,11 @@ func ReduceConformanceCases(
 
 // ReduceAmbiguities merges, deduplicates, and sorts ambiguities across all fragments and schema conflicts.
 func ReduceAmbiguities(fragments []AnalysisFragment, schemaConflicts []string) []string {
-	var all []string
+	total := len(schemaConflicts)
+	for _, frag := range fragments {
+		total += len(frag.Ambiguities)
+	}
+	all := make([]string, 0, total)
 	for _, frag := range fragments {
 		all = append(all, frag.Ambiguities...)
 	}
@@ -565,7 +618,11 @@ func buildTargetClassification(inv SurfaceInventory, features []schemas.Feature)
 }
 
 func collectWireConstants(fragments []AnalysisFragment, cfg firewall.ScannerConfig) []schemas.WireInteroperabilityConstant {
-	byName := make(map[string]schemas.WireInteroperabilityConstant)
+	total := 0
+	for _, frag := range fragments {
+		total += len(frag.WireConstants)
+	}
+	byName := make(map[string]schemas.WireInteroperabilityConstant, total)
 	for _, frag := range fragments {
 		for _, wc := range frag.WireConstants {
 			val := strings.TrimSpace(wc.Value)
@@ -594,7 +651,11 @@ func collectWireConstants(fragments []AnalysisFragment, cfg firewall.ScannerConf
 }
 
 func collectInterfaces(fragments []AnalysisFragment) []schemas.InterfaceSpec {
-	byID := make(map[string]schemas.InterfaceSpec)
+	total := 0
+	for _, frag := range fragments {
+		total += len(frag.Interfaces)
+	}
+	byID := make(map[string]schemas.InterfaceSpec, total)
 	for _, frag := range fragments {
 		for _, iface := range frag.Interfaces {
 			id := strings.TrimSpace(iface.ID)
@@ -621,15 +682,22 @@ func collectInterfaces(fragments []AnalysisFragment) []schemas.InterfaceSpec {
 }
 
 func collectUserJourneys(fragments []AnalysisFragment) []schemas.UserJourney {
-	var raw []schemas.UserJourney
-	seen := make(map[string]bool)
+	total := 0
+	for _, frag := range fragments {
+		total += len(frag.UserJourneys)
+	}
+	raw := make([]schemas.UserJourney, 0, total)
+	seen := make(map[string]struct{}, total)
 	for _, frag := range fragments {
 		for _, uj := range frag.UserJourneys {
 			key := strings.ToLower(strings.TrimSpace(uj.Actor + "|" + uj.Trigger))
-			if key == "|" || seen[key] {
+			if key == "|" {
 				continue
 			}
-			seen[key] = true
+			if _, dup := seen[key]; dup {
+				continue
+			}
+			seen[key] = struct{}{}
 			raw = append(raw, uj)
 		}
 	}
@@ -710,10 +778,17 @@ func renderBehavioralSpecMarkdown(
 	return b.String()
 }
 
-func conformanceDedupKey(tc schemas.ConformanceTest) string {
+func conformanceDedupKey(h hash.Hash, tc schemas.ConformanceTest) [32]byte {
 	rawInput, _ := json.Marshal(tc.Input)
-	sum := sha256.Sum256(append([]byte(tc.FeatureID+"|"+tc.Runner+"|"), rawInput...))
-	return hex.EncodeToString(sum[:])
+	h.Reset()
+	_, _ = h.Write([]byte(tc.FeatureID))
+	_, _ = h.Write([]byte{'|'})
+	_, _ = h.Write([]byte(tc.Runner))
+	_, _ = h.Write([]byte{'|'})
+	_, _ = h.Write(rawInput)
+	var sum [32]byte
+	h.Sum(sum[:0])
+	return sum
 }
 
 func marshalPrettyJSON(v any) ([]byte, error) {

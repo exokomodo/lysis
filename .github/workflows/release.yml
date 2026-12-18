@@ -1,0 +1,145 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version string for dry-run packaging (e.g. v0.1.0)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: "go.mod"
+          cache: true
+
+      - name: Download Go dependencies
+        run: make deps
+
+      - name: Run Go tests (-race)
+        run: GOTOOLCHAIN=go1.25.0+auto go test -count=1 -race ./...
+
+      - name: Run golangci-lint
+        run: make check
+
+      - name: Validate Python adapter bridges
+        run: python3 -m py_compile adapters/*.py
+
+  release:
+    needs: verify
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: "go.mod"
+          cache: true
+
+      - name: Resolve release version
+        id: meta
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            VERSION="${GITHUB_REF_NAME}"
+          elif [ -n "${INPUT_VERSION}" ]; then
+            VERSION="${INPUT_VERSION}"
+          else
+            VERSION="v0.1.0-dev+${GITHUB_SHA::7}"
+          fi
+          VERSION_NO_V="${VERSION#[vV]}"
+          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
+          echo "version_no_v=${VERSION_NO_V}" >> "${GITHUB_OUTPUT}"
+
+      - name: Build and package cross-platform static binaries
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          VERSION_NO_V: ${{ steps.meta.outputs.version_no_v }}
+        run: |
+          set -euo pipefail
+          rm -rf dist staging
+          mkdir -p dist staging
+
+          TARGETS=(
+            "darwin/arm64"
+            "darwin/amd64"
+            "linux/arm64"
+            "linux/amd64"
+            "windows/amd64"
+          )
+
+          for target in "${TARGETS[@]}"; do
+            GOOS="${target%/*}"
+            GOARCH="${target#*/}"
+            BIN_NAME="lysis"
+            if [ "${GOOS}" = "windows" ]; then
+              BIN_NAME="lysis.exe"
+            fi
+
+            STAGE_DIR="staging/${GOOS}_${GOARCH}"
+            mkdir -p "${STAGE_DIR}"
+
+            echo "Building lysis ${VERSION} for ${GOOS}/${GOARCH}..."
+            GOTOOLCHAIN=go1.25.0+auto CGO_ENABLED=0 GOOS="${GOOS}" GOARCH="${GOARCH}" \
+              go build -trimpath \
+              -ldflags="-s -w -X main.version=${VERSION} -X main.commit=${GITHUB_SHA}" \
+              -o "${STAGE_DIR}/${BIN_NAME}" \
+              ./cmd/lysis
+
+            cp LICENSE README.md "${STAGE_DIR}/"
+
+            if [ "${GOOS}" = "windows" ]; then
+              ARCHIVE="lysis_${VERSION_NO_V}_${GOOS}_${GOARCH}.zip"
+              (cd "${STAGE_DIR}" && zip -q -r "${GITHUB_WORKSPACE}/dist/${ARCHIVE}" "${BIN_NAME}" LICENSE README.md)
+            else
+              ARCHIVE="lysis_${VERSION_NO_V}_${GOOS}_${GOARCH}.tar.gz"
+              tar -czf "dist/${ARCHIVE}" -C "${STAGE_DIR}" "${BIN_NAME}" LICENSE README.md
+            fi
+          done
+
+          (
+            cd dist
+            LC_ALL=C sha256sum lysis_* > checksums.txt
+            sha256sum -c checksums.txt
+            cat checksums.txt
+          )
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: lysis-${{ steps.meta.outputs.version_no_v }}
+          path: dist/*
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          if gh release view "${VERSION}" >/dev/null 2>&1; then
+            gh release upload "${VERSION}" dist/* --clobber
+          else
+            gh release create "${VERSION}" dist/* \
+              --title "Lysis ${VERSION}" \
+              --generate-notes
+          fi

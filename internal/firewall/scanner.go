@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"hash/fnv"
 	"io/fs"
 	"math"
 	"os"
@@ -508,7 +507,7 @@ func runStage1SourceTreeValidation(files []bundleFile, mode schemas.OperatingMod
 			}
 		}
 
-		walkJSONObjects(bf.ParsedJSON, nil, func(ptr string, key string, _ any) {
+		walkJSONObjects(bf.ParsedJSON, nil, func(path []string, key string, _ any) {
 			if bannedSourceFieldNames[strings.ToLower(key)] {
 				findings = append(findings, Finding{
 					Stage:       1,
@@ -516,7 +515,7 @@ func runStage1SourceTreeValidation(files []bundleFile, mode schemas.OperatingMod
 					RuleID:      "BANNED_SOURCE_FIELD",
 					Severity:    SeverityError,
 					File:        bf.RelPath,
-					JSONPointer: ptr,
+					JSONPointer: formatJSONPointer(path),
 					Message:     fmt.Sprintf("banned raw source-code field %q is prohibited in clean-room artifacts", key),
 				})
 			}
@@ -775,7 +774,7 @@ func runStage1SchemaValidation(files []bundleFile, mode schemas.OperatingMode) [
 		}
 
 		// Recursively reject banned raw source-code / disassembly field names anywhere in JSON.
-		walkJSONObjects(bf.ParsedJSON, nil, func(ptr string, key string, _ any) {
+		walkJSONObjects(bf.ParsedJSON, nil, func(path []string, key string, _ any) {
 			if bannedSourceFieldNames[strings.ToLower(key)] {
 				findings = append(findings, Finding{
 					Stage:       1,
@@ -783,7 +782,7 @@ func runStage1SchemaValidation(files []bundleFile, mode schemas.OperatingMode) [
 					RuleID:      "BANNED_SOURCE_FIELD",
 					Severity:    SeverityError,
 					File:        bf.RelPath,
-					JSONPointer: ptr,
+					JSONPointer: formatJSONPointer(path),
 					Message:     fmt.Sprintf("banned raw source-code field %q is prohibited in clean-room artifacts", key),
 				})
 			}
@@ -1063,47 +1062,53 @@ func isMinifiedJSLine(s string) bool {
 	return float64(spaces)/float64(len(s)) < 0.05
 }
 
-// --- Stage 3: Rolling K-gram / Winnowing + MinHash Similarity Scan ---
+// --- Stage 3: Rolling K-gram / Inverted Index Similarity Scan ---
+
+const (
+	fnvOffset64 uint64 = 14695981039346656037
+	fnvPrime64  uint64 = 1099511628211
+)
 
 type corpusDoc struct {
-	Source   string
-	Tokens   []string
-	KGrams3  map[uint64]struct{}
-	KGramsK  map[uint64]struct{}
-	MinHash3 []uint64
-	MinHashK []uint64
+	Source     string
+	Tokens     []string
+	KGrams3Len int32
+	KGramsKLen int32
 }
 
 type kgramPos struct {
-	DocIdx int
-	Pos    int
+	DocIdx int32
+	Pos    int32
+}
+
+type tokSeqKey struct {
+	h1     uint64
+	h2     uint64
+	length int
 }
 
 type roomACorpus struct {
-	Docs        []corpusDoc
-	WinnowIndex map[uint64][]kgramPos
-	KGramIndex  map[uint64][]kgramPos
-	Canaries    []string
-	K           int
-	Window      int
-	NumPerms    int
+	Docs       []corpusDoc
+	KGramIndex map[uint64][]kgramPos
+	DocIndex3  map[uint64][]int32
+	Canaries   []string
+	K          int
+	Window     int
+	NumPerms   int
+	seenSeqs   map[tokSeqKey]struct{}
+	scratchH3  []uint64
+	scratchHK  []uint64
 }
 
 func buildRoomACorpus(ws *Workspace, cfg ScannerConfig) (*roomACorpus, error) {
-	corpus := &roomACorpus{
-		WinnowIndex: make(map[uint64][]kgramPos),
-		KGramIndex:  make(map[uint64][]kgramPos),
-		K:           cfg.WinnowingK,
-		Window:      cfg.WinnowingWindow,
-		NumPerms:    cfg.MinHashPermutations,
+	type corpusFile struct {
+		abs  string
+		rel  string
+		size int64
 	}
 
-	canarySet := make(map[string]bool)
-	for _, c := range cfg.CanaryStrings {
-		if trimmed := strings.TrimSpace(c); trimmed != "" {
-			canarySet[trimmed] = true
-		}
-	}
+	var corpusFiles []corpusFile
+	var totalBytes int64
 
 	sourceDirs := []string{ws.RoomATargetDir(), ws.RoomACapturesDir()}
 	for _, dir := range sourceDirs {
@@ -1120,36 +1125,17 @@ func buildRoomACorpus(ws *Workspace, cfg ScannerConfig) (*roomACorpus, error) {
 			if d.IsDir() {
 				return nil
 			}
-			data, err := os.ReadFile(p)
-			if err != nil {
-				return err
+			var sz int64
+			if info, infoErr := d.Info(); infoErr == nil {
+				sz = info.Size()
 			}
 			rel, _ := filepath.Rel(ws.RoomADir(), p)
-			rel = filepath.ToSlash(rel)
-
-			var segments []string
-			if isLikelyText(data) {
-				text := string(data)
-				for _, m := range reAutoCanary.FindAllString(text, -1) {
-					canarySet[m] = true
-				}
-				segments = splitTextSegments(text)
-			} else {
-				printable := extractPrintableStrings(data, 4)
-				joined := strings.Join(printable, "\n")
-				for _, m := range reAutoCanary.FindAllString(joined, -1) {
-					canarySet[m] = true
-				}
-				segments = printable
-			}
-
-			for _, seg := range segments {
-				toks := tokenize(seg)
-				if len(toks) < 3 {
-					continue
-				}
-				corpus.addDoc(rel, toks)
-			}
+			corpusFiles = append(corpusFiles, corpusFile{
+				abs:  p,
+				rel:  filepath.ToSlash(rel),
+				size: sz,
+			})
+			totalBytes += sz
 			return nil
 		})
 		if err != nil {
@@ -1157,37 +1143,144 @@ func buildRoomACorpus(ws *Workspace, cfg ScannerConfig) (*roomACorpus, error) {
 		}
 	}
 
-	for c := range canarySet {
-		corpus.Canaries = append(corpus.Canaries, c)
+	estKGrams := clampInt(int(totalBytes/8), 64, 262144)
+	estDocs := clampInt(int(totalBytes/64), 32, 65536)
+
+	corpus := &roomACorpus{
+		Docs:       make([]corpusDoc, 0, estDocs),
+		KGramIndex: make(map[uint64][]kgramPos, estKGrams),
+		K:          cfg.WinnowingK,
+		Window:     cfg.WinnowingWindow,
+		NumPerms:   cfg.MinHashPermutations,
+		seenSeqs:   make(map[tokSeqKey]struct{}, estDocs),
 	}
-	sort.Strings(corpus.Canaries)
+	if corpus.K != 3 {
+		corpus.DocIndex3 = make(map[uint64][]int32, estKGrams)
+	}
+
+	canarySet := make(map[string]bool, len(cfg.CanaryStrings))
+	for _, c := range cfg.CanaryStrings {
+		if trimmed := strings.TrimSpace(c); trimmed != "" {
+			canarySet[trimmed] = true
+		}
+	}
+
+	for _, cf := range corpusFiles {
+		data, err := os.ReadFile(cf.abs)
+		if err != nil {
+			return nil, err
+		}
+
+		if isLikelyText(data) {
+			text := string(data)
+			if strings.Contains(text, "CANARY_") {
+				for _, m := range reAutoCanary.FindAllString(text, -1) {
+					canarySet[m] = true
+				}
+			}
+			forEachTextSegment(text, func(seg string) {
+				toks := tokenize(seg)
+				if len(toks) < 3 {
+					return
+				}
+				corpus.addDoc(cf.rel, toks)
+			})
+		} else {
+			forEachPrintableString(data, 4, func(seg string) {
+				if strings.Contains(seg, "CANARY_") {
+					for _, m := range reAutoCanary.FindAllString(seg, -1) {
+						canarySet[m] = true
+					}
+				}
+				toks := tokenize(seg)
+				if len(toks) < 3 {
+					return
+				}
+				corpus.addDoc(cf.rel, toks)
+			})
+		}
+	}
+
+	// Release build-only scratch buffers and dedup map before Stage 3 query scanning.
+	corpus.seenSeqs = nil
+	corpus.scratchH3 = nil
+	corpus.scratchHK = nil
+
+	if len(canarySet) > 0 {
+		corpus.Canaries = make([]string, 0, len(canarySet))
+		for c := range canarySet {
+			corpus.Canaries = append(corpus.Canaries, c)
+		}
+		sort.Strings(corpus.Canaries)
+	}
 	return corpus, nil
 }
 
 func (c *roomACorpus) addDoc(source string, toks []string) {
-	docIdx := len(c.Docs)
+	seqKey := hashTokenSequence(toks)
+	if _, dup := c.seenSeqs[seqKey]; dup {
+		return
+	}
+	c.seenSeqs[seqKey] = struct{}{}
+
+	docIdx := int32(len(c.Docs))
 	doc := corpusDoc{
-		Source:  source,
-		Tokens:  toks,
-		KGrams3: buildKGramSet(toks, 3),
-		KGramsK: buildKGramSet(toks, c.K),
+		Source: source,
+		Tokens: toks,
 	}
-	if len(doc.KGrams3) > 0 {
-		doc.MinHash3 = computeMinHash(doc.KGrams3, c.NumPerms)
+
+	if c.K != 3 && len(toks) >= 3 {
+		hashes3 := rollingKGramHashesInto(toks, 3, c.scratchH3[:0])
+		c.scratchH3 = hashes3
+		var unique3 int32
+		for _, h := range hashes3 {
+			list := c.DocIndex3[h]
+			if len(list) == 0 || list[len(list)-1] != docIdx {
+				c.DocIndex3[h] = append(list, docIdx)
+				unique3++
+			}
+		}
+		doc.KGrams3Len = unique3
 	}
-	if len(doc.KGramsK) > 0 {
-		doc.MinHashK = computeMinHash(doc.KGramsK, c.NumPerms)
-	}
-	c.Docs = append(c.Docs, doc)
 
 	if len(toks) >= c.K {
-		hashes := rollingKGramHashes(toks, c.K)
-		for pos, h := range hashes {
-			c.KGramIndex[h] = append(c.KGramIndex[h], kgramPos{DocIdx: docIdx, Pos: pos})
+		hashesK := rollingKGramHashesInto(toks, c.K, c.scratchHK[:0])
+		c.scratchHK = hashesK
+		var uniqueK int32
+		for pos, h := range hashesK {
+			list := c.KGramIndex[h]
+			if len(list) == 0 || list[len(list)-1].DocIdx != docIdx {
+				uniqueK++
+			}
+			c.KGramIndex[h] = append(list, kgramPos{DocIdx: docIdx, Pos: int32(pos)})
 		}
-		for _, fp := range winnowFingerprints(hashes, c.Window) {
-			c.WinnowIndex[fp.Hash] = append(c.WinnowIndex[fp.Hash], kgramPos{DocIdx: docIdx, Pos: fp.Pos})
+		doc.KGramsKLen = uniqueK
+		if c.K == 3 {
+			doc.KGrams3Len = uniqueK
 		}
+	}
+
+	c.Docs = append(c.Docs, doc)
+}
+
+type overlapPair struct {
+	docIdx int32
+	delta  int32
+}
+
+type stage3Scratch struct {
+	hashesK   []uint64
+	hashes3   []uint64
+	seenPairs map[overlapPair]struct{}
+	segSet    map[uint64]struct{}
+	docCounts map[int32]int
+}
+
+func newStage3Scratch() *stage3Scratch {
+	return &stage3Scratch{
+		seenPairs: make(map[overlapPair]struct{}, 64),
+		segSet:    make(map[uint64]struct{}, 64),
+		docCounts: make(map[int32]int, 64),
 	}
 }
 
@@ -1195,6 +1288,7 @@ func runStage3SimilarityScan(files []bundleFile, corpus *roomACorpus, allow wire
 	var findings []Finding
 	maxOverlap := 0
 	maxJaccard := 0.0
+	scratch := newStage3Scratch()
 
 	checkSegment := func(file, ptr string, line int, raw string) {
 		trimmed := strings.TrimSpace(raw)
@@ -1229,8 +1323,14 @@ func runStage3SimilarityScan(files []bundleFile, corpus *roomACorpus, allow wire
 			return
 		}
 
-		// 2. Rolling k-gram / Winnowing exact consecutive token overlap detection.
-		overlap, matchedSrc, matchedSpan := longestConsecutiveOverlap(toks, corpus)
+		var hashesK []uint64
+		if len(toks) >= corpus.K && len(corpus.Docs) > 0 {
+			hashesK = rollingKGramHashesInto(toks, corpus.K, scratch.hashesK[:0])
+			scratch.hashesK = hashesK
+		}
+
+		// 2. Rolling k-gram exact consecutive token overlap detection.
+		overlap, matchedSrc, matchedSpan := longestConsecutiveOverlap(toks, hashesK, corpus, scratch)
 		if overlap > maxOverlap {
 			maxOverlap = overlap
 		}
@@ -1248,9 +1348,9 @@ func runStage3SimilarityScan(files []bundleFile, corpus *roomACorpus, allow wire
 			})
 		}
 
-		// 3. MinHash + exact Jaccard similarity check for paragraphs/segments (>= 6 tokens).
+		// 3. Exact inverted-index Jaccard similarity check for paragraphs/segments (>= 6 tokens).
 		if len(toks) >= 6 {
-			jacc, jaccSrc := maxSegmentJaccard(toks, corpus, cfg.MaxJaccard)
+			jacc, jaccSrc := maxSegmentJaccard(toks, hashesK, corpus, scratch)
 			if jacc > maxJaccard {
 				maxJaccard = jacc
 			}
@@ -1291,35 +1391,38 @@ func runStage3SimilarityScan(files []bundleFile, corpus *roomACorpus, allow wire
 	return findings, maxOverlap, maxJaccard
 }
 
-func longestConsecutiveOverlap(toks []string, corpus *roomACorpus) (int, string, string) {
-	if len(toks) < corpus.K || len(corpus.Docs) == 0 {
+func longestConsecutiveOverlap(toks []string, hashes []uint64, corpus *roomACorpus, scratch *stage3Scratch) (int, string, string) {
+	if len(hashes) == 0 || len(corpus.Docs) == 0 {
 		return 0, "", ""
 	}
-	hashes := rollingKGramHashes(toks, corpus.K)
 	bestLen := 0
 	bestSrc := ""
 	bestStart := 0
 
-	// Check both Winnowing fingerprints and direct k-gram hits for guaranteed recall.
-	type pair struct{ docIdx, delta int }
-	seen := make(map[pair]bool)
+	seen := scratch.seenPairs
+	if len(seen) > 0 {
+		clear(seen)
+	}
 
 	for pos, h := range hashes {
 		hits := corpus.KGramIndex[h]
+		if len(hits) == 0 {
+			continue
+		}
 		for _, hit := range hits {
-			d := pair{docIdx: hit.DocIdx, delta: pos - hit.Pos}
-			if seen[d] {
+			d := overlapPair{docIdx: hit.DocIdx, delta: int32(pos) - hit.Pos}
+			if _, dup := seen[d]; dup {
 				continue
 			}
-			seen[d] = true
+			seen[d] = struct{}{}
 
 			docToks := corpus.Docs[hit.DocIdx].Tokens
-			i, j := pos, hit.Pos
+			i, j := pos, int(hit.Pos)
 			for i > 0 && j > 0 && toks[i-1] == docToks[j-1] {
 				i--
 				j--
 			}
-			endI, endJ := pos+corpus.K, hit.Pos+corpus.K
+			endI, endJ := pos+corpus.K, int(hit.Pos)+corpus.K
 			for endI < len(toks) && endJ < len(docToks) && toks[endI] == docToks[endJ] {
 				endI++
 				endJ++
@@ -1329,6 +1432,9 @@ func longestConsecutiveOverlap(toks []string, corpus *roomACorpus) (int, string,
 				bestLen = runLen
 				bestSrc = corpus.Docs[hit.DocIdx].Source
 				bestStart = i
+				if bestLen == len(toks) {
+					return bestLen, bestSrc, strings.Join(toks[bestStart:bestStart+bestLen], " ")
+				}
 			}
 		}
 	}
@@ -1338,7 +1444,7 @@ func longestConsecutiveOverlap(toks []string, corpus *roomACorpus) (int, string,
 	return bestLen, bestSrc, strings.Join(toks[bestStart:bestStart+bestLen], " ")
 }
 
-func maxSegmentJaccard(toks []string, corpus *roomACorpus, threshold float64) (float64, string) {
+func maxSegmentJaccard(toks []string, hashesK []uint64, corpus *roomACorpus, scratch *stage3Scratch) (float64, string) {
 	if len(corpus.Docs) == 0 {
 		return 0, ""
 	}
@@ -1346,170 +1452,194 @@ func maxSegmentJaccard(toks []string, corpus *roomACorpus, threshold float64) (f
 	if len(toks) >= corpus.K+4 {
 		k = corpus.K
 	}
-	segSet := buildKGramSet(toks, k)
-	if len(segSet) == 0 {
+
+	var segHashes []uint64
+	if k == corpus.K {
+		segHashes = hashesK
+	} else {
+		segHashes = rollingKGramHashesInto(toks, 3, scratch.hashes3[:0])
+		scratch.hashes3 = segHashes
+	}
+	if len(segHashes) == 0 {
 		return 0, ""
 	}
-	segSig := computeMinHash(segSet, corpus.NumPerms)
+
+	segSet := scratch.segSet
+	if len(segSet) > 0 {
+		clear(segSet)
+	}
+	for _, h := range segHashes {
+		segSet[h] = struct{}{}
+	}
+	segLen := len(segSet)
+	if segLen == 0 {
+		return 0, ""
+	}
+
+	counts := scratch.docCounts
+	if len(counts) > 0 {
+		clear(counts)
+	}
+
+	useKIndex := k == corpus.K
+	if useKIndex {
+		for h := range segSet {
+			hits := corpus.KGramIndex[h]
+			lastDoc := int32(-1)
+			for _, hit := range hits {
+				if hit.DocIdx == lastDoc {
+					continue
+				}
+				lastDoc = hit.DocIdx
+				counts[hit.DocIdx]++
+			}
+		}
+	} else {
+		for h := range segSet {
+			for _, docIdx := range corpus.DocIndex3[h] {
+				counts[docIdx]++
+			}
+		}
+	}
 
 	best := 0.0
+	bestDocIdx := int32(-1)
 	bestSrc := ""
-	for _, doc := range corpus.Docs {
-		var docSet map[uint64]struct{}
-		var docSig []uint64
-		if k == 3 {
-			docSet = doc.KGrams3
-			docSig = doc.MinHash3
+	for docIdx, inter := range counts {
+		var docLen int
+		if useKIndex {
+			docLen = int(corpus.Docs[docIdx].KGramsKLen)
 		} else {
-			docSet = doc.KGramsK
-			docSig = doc.MinHashK
+			docLen = int(corpus.Docs[docIdx].KGrams3Len)
 		}
-		if len(docSet) == 0 || len(docSig) == 0 {
+		union := segLen + docLen - inter
+		if union <= 0 {
 			continue
 		}
-		// Fast MinHash pre-filter before computing exact Jaccard.
-		est := estimateMinHashJaccard(segSig, docSig)
-		if est < threshold*0.5 && est < best {
-			continue
-		}
-		exact := exactJaccard(segSet, docSet)
-		if exact > best {
+		exact := float64(inter) / float64(union)
+		if exact > best || (exact == best && (bestDocIdx < 0 || docIdx < bestDocIdx)) {
 			best = exact
-			bestSrc = doc.Source
+			bestDocIdx = docIdx
+			bestSrc = corpus.Docs[docIdx].Source
 		}
 	}
 	return best, bestSrc
 }
 
 func tokenize(s string) []string {
-	return reTokenWord.FindAllString(strings.ToLower(s), -1)
-}
-
-func rollingKGramHashes(toks []string, k int) []uint64 {
-	if len(toks) < k || k <= 0 {
+	tokCount := 0
+	totalBytes := 0
+	inTok := false
+	for i := range len(s) {
+		b := s[i]
+		if b >= 0x80 {
+			return reTokenWord.FindAllString(strings.ToLower(s), -1)
+		}
+		isAlnum := (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+		if isAlnum {
+			totalBytes++
+			if !inTok {
+				tokCount++
+				inTok = true
+			}
+		} else {
+			inTok = false
+		}
+	}
+	if tokCount == 0 {
 		return nil
 	}
-	out := make([]uint64, 0, len(toks)-k+1)
-	for i := range len(toks) - k + 1 {
-		h := fnv.New64a()
-		for j := range k {
-			if j > 0 {
-				_, _ = h.Write([]byte{0})
-			}
-			_, _ = h.Write([]byte(toks[i+j]))
+
+	var sb strings.Builder
+	sb.Grow(totalBytes)
+	var stackEnds [64]int
+	ends := stackEnds[:0]
+	if tokCount > len(stackEnds) {
+		ends = make([]int, 0, tokCount)
+	}
+
+	inTok = false
+	for i := range len(s) {
+		b := s[i]
+		switch {
+		case b >= 'A' && b <= 'Z':
+			sb.WriteByte(b + ('a' - 'A'))
+			inTok = true
+		case (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9'):
+			sb.WriteByte(b)
+			inTok = true
+		case inTok:
+			ends = append(ends, sb.Len())
+			inTok = false
 		}
-		out = append(out, h.Sum64())
+	}
+	if inTok {
+		ends = append(ends, sb.Len())
+	}
+
+	joined := sb.String()
+	out := make([]string, len(ends))
+	start := 0
+	for i, end := range ends {
+		out[i] = joined[start:end]
+		start = end
 	}
 	return out
 }
 
-func buildKGramSet(toks []string, k int) map[uint64]struct{} {
-	hashes := rollingKGramHashes(toks, k)
-	if len(hashes) == 0 {
-		return nil
+func rollingKGramHashesInto(toks []string, k int, dst []uint64) []uint64 {
+	if len(toks) < k || k <= 0 {
+		return dst[:0]
 	}
-	set := make(map[uint64]struct{}, len(hashes))
-	for _, h := range hashes {
-		set[h] = struct{}{}
+	n := len(toks) - k + 1
+	if cap(dst) < n {
+		dst = make([]uint64, n)
+	} else {
+		dst = dst[:n]
 	}
-	return set
-}
-
-type winnowFP struct {
-	Hash uint64
-	Pos  int
-}
-
-// winnowFingerprints implements Schleimer et al. (2003) Winnowing over k-gram hashes.
-func winnowFingerprints(hashes []uint64, window int) []winnowFP {
-	if len(hashes) == 0 {
-		return nil
-	}
-	if window <= 1 || len(hashes) <= window {
-		minIdx := 0
-		for i := 1; i < len(hashes); i++ {
-			if hashes[i] <= hashes[minIdx] {
-				minIdx = i
-			}
-		}
-		return []winnowFP{{Hash: hashes[minIdx], Pos: minIdx}}
-	}
-
-	var fps []winnowFP
-	lastSelected := -1
-	for start := range len(hashes) - window + 1 {
-		minIdx := start
-		for i := start + 1; i < start+window; i++ {
-			if hashes[i] <= hashes[minIdx] {
-				minIdx = i
-			}
-		}
-		if minIdx != lastSelected {
-			fps = append(fps, winnowFP{Hash: hashes[minIdx], Pos: minIdx})
-			lastSelected = minIdx
-		}
-	}
-	return fps
-}
-
-func computeMinHash(set map[uint64]struct{}, numPerms int) []uint64 {
-	sig := make([]uint64, numPerms)
-	for i := range numPerms {
-		sig[i] = math.MaxUint64
-	}
-	for h := range set {
-		for i := range numPerms {
-			// Deterministic odd-multiplier affine mixing per permutation index.
-			a := uint64(i)*0x9e3779b97f4a7c15 | 1
-			b := uint64(i+1) * 0xbf58476d1ce4e5b9
-			v := splitMix64(h*a + b)
-			if v < sig[i] {
-				sig[i] = v
-			}
-		}
-	}
-	return sig
-}
-
-func splitMix64(x uint64) uint64 {
-	x += 0x9e3779b97f4a7c15
-	x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9
-	x = (x ^ (x >> 27)) * 0x94d049bb133111eb
-	return x ^ (x >> 31)
-}
-
-func estimateMinHashJaccard(a, b []uint64) float64 {
-	n := min(len(a), len(b))
-	if n == 0 {
-		return 0
-	}
-	matches := 0
 	for i := range n {
-		if a[i] == b[i] {
-			matches++
+		h := fnvOffset64
+		for j := range k {
+			if j > 0 {
+				h *= fnvPrime64
+			}
+			tok := toks[i+j]
+			for idx := range len(tok) {
+				h ^= uint64(tok[idx])
+				h *= fnvPrime64
+			}
 		}
+		dst[i] = h
 	}
-	return float64(matches) / float64(n)
+	return dst
 }
 
-func exactJaccard(a, b map[uint64]struct{}) float64 {
-	if len(a) == 0 || len(b) == 0 {
-		return 0
-	}
-	if len(a) > len(b) {
-		a, b = b, a
-	}
-	inter := 0
-	for k := range a {
-		if _, ok := b[k]; ok {
-			inter++
+func hashTokenSequence(toks []string) tokSeqKey {
+	const altOffset64 uint64 = fnvOffset64 ^ 0x9e3779b97f4a7c15
+	h1 := fnvOffset64
+	h2 := altOffset64
+	for i, tok := range toks {
+		if i > 0 {
+			h1 *= fnvPrime64
+			h2 = (h2 ^ 0xff) * fnvPrime64
+		}
+		for j := range len(tok) {
+			b := uint64(tok[j])
+			h1 = (h1 ^ b) * fnvPrime64
+			h2 = (h2 ^ (b + uint64(i&0xff))) * fnvPrime64
 		}
 	}
-	union := len(a) + len(b) - inter
-	if union == 0 {
-		return 0
+	return tokSeqKey{h1: h1, h2: h2, length: len(toks)}
+}
+
+func clampInt(v, lo, hi int) int {
+	if v < lo {
+		return lo
 	}
-	return float64(inter) / float64(union)
+	if v > hi {
+		return hi
+	}
+	return v
 }
 
 // --- Stage 5: Asset & Trademark Hygiene Check ---
@@ -1685,14 +1815,7 @@ func detectBlockedAssetMagic(data []byte) string {
 
 // --- JSON & Text Traversal Helpers ---
 
-func appendPathSegment(path []string, seg string) []string {
-	out := make([]string, len(path)+1)
-	copy(out, path)
-	out[len(path)] = seg
-	return out
-}
-
-func walkJSONObjects(v any, path []string, fn func(ptr string, key string, val any)) {
+func walkJSONObjects(v any, path []string, fn func(path []string, key string, val any)) {
 	switch node := v.(type) {
 	case map[string]any:
 		keys := make([]string, 0, len(node))
@@ -1701,14 +1824,16 @@ func walkJSONObjects(v any, path []string, fn func(ptr string, key string, val a
 		}
 		sort.Strings(keys)
 		for _, k := range keys {
-			childPath := appendPathSegment(path, k)
-			fn(formatJSONPointer(childPath), k, node[k])
-			walkJSONObjects(node[k], childPath, fn)
+			path = append(path, k)
+			fn(path, k, node[k])
+			walkJSONObjects(node[k], path, fn)
+			path = path[:len(path)-1]
 		}
 	case []any:
 		for i, elem := range node {
-			childPath := appendPathSegment(path, strconv.Itoa(i))
-			walkJSONObjects(elem, childPath, fn)
+			path = append(path, strconv.Itoa(i))
+			walkJSONObjects(elem, path, fn)
+			path = path[:len(path)-1]
 		}
 	}
 }
@@ -1724,13 +1849,15 @@ func walkJSONStrings(v any, path []string, fn func(ptr string, s string)) {
 		}
 		sort.Strings(keys)
 		for _, k := range keys {
-			childPath := appendPathSegment(path, k)
-			walkJSONStrings(node[k], childPath, fn)
+			path = append(path, k)
+			walkJSONStrings(node[k], path, fn)
+			path = path[:len(path)-1]
 		}
 	case []any:
 		for i, elem := range node {
-			childPath := appendPathSegment(path, strconv.Itoa(i))
-			walkJSONStrings(elem, childPath, fn)
+			path = append(path, strconv.Itoa(i))
+			walkJSONStrings(elem, path, fn)
+			path = path[:len(path)-1]
 		}
 	}
 }
@@ -1749,38 +1876,70 @@ func isLikelyText(data []byte) bool {
 	return utf8.Valid(sample)
 }
 
-func extractPrintableStrings(data []byte, minLen int) []string {
-	var out []string
-	var cur []byte
-	for _, b := range data {
+func forEachPrintableString(data []byte, minLen int, fn func(s string)) {
+	start := -1
+	for i, b := range data {
 		if (b >= 0x20 && b <= 0x7e) || b == '\t' {
-			cur = append(cur, b)
-		} else {
-			if len(cur) >= minLen {
-				out = append(out, string(cur))
+			if start < 0 {
+				start = i
 			}
-			cur = cur[:0]
+		} else if start >= 0 {
+			if i-start >= minLen {
+				fn(string(data[start:i]))
+			}
+			start = -1
 		}
 	}
-	if len(cur) >= minLen {
-		out = append(out, string(cur))
+	if start >= 0 && len(data)-start >= minLen {
+		fn(string(data[start:]))
 	}
-	return out
 }
 
-func splitTextSegments(text string) []string {
-	var segments []string
-	for _, para := range strings.Split(text, "\n\n") {
-		if trimmed := strings.TrimSpace(para); trimmed != "" {
-			segments = append(segments, trimmed)
+func forEachTextSegment(text string, fn func(seg string)) {
+	var para strings.Builder
+	paraLines := 0
+	flushPara := func() {
+		if paraLines > 1 {
+			if trimmed := strings.TrimSpace(para.String()); trimmed != "" {
+				fn(trimmed)
+			}
+		}
+		para.Reset()
+		paraLines = 0
+	}
+
+	rest := text
+	for {
+		idx := strings.IndexByte(rest, '\n')
+		var rawLine string
+		var done bool
+		if idx < 0 {
+			rawLine = rest
+			done = true
+		} else {
+			rawLine = rest[:idx]
+			rest = rest[idx+1:]
+		}
+
+		if rawLine == "" {
+			flushPara()
+		} else {
+			if paraLines > 0 {
+				para.WriteByte('\n')
+			}
+			para.WriteString(rawLine)
+			paraLines++
+
+			if trimmed := strings.TrimSpace(rawLine); trimmed != "" {
+				fn(trimmed)
+			}
+		}
+
+		if done {
+			break
 		}
 	}
-	for _, line := range strings.Split(text, "\n") {
-		if trimmed := strings.TrimSpace(line); trimmed != "" {
-			segments = append(segments, trimmed)
-		}
-	}
-	return segments
+	flushPara()
 }
 
 type textParagraph struct {

@@ -9,7 +9,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
-	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -632,11 +631,18 @@ func dedupeStrings(in []string) []string {
 	if len(in) == 0 {
 		return []string{}
 	}
+	seen := make(map[string]struct{}, len(in))
 	out := make([]string, 0, len(in))
 	for _, v := range in {
-		if trimmed := strings.TrimSpace(v); trimmed != "" && !slices.Contains(out, trimmed) {
-			out = append(out, trimmed)
+		trimmed := strings.TrimSpace(v)
+		if trimmed == "" {
+			continue
 		}
+		if _, dup := seen[trimmed]; dup {
+			continue
+		}
+		seen[trimmed] = struct{}{}
+		out = append(out, trimmed)
 	}
 	sort.Strings(out)
 	return out
