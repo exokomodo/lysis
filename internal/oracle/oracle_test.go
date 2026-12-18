@@ -52,6 +52,24 @@ func TestCanonicalNormalizers(t *testing.T) {
 	}
 }
 
+func TestNormalizeTempPathsLinuxTMPDIR(t *testing.T) {
+	t.Setenv("TMPDIR", "/tmp")
+
+	defs := map[string]schemas.Normalizer{
+		"normalize_temp_paths": {Kind: "path_placeholder", Placeholder: "<TMP>"},
+	}
+
+	raw := "path=/tmp/run-42/store.lkv bare=/tmp"
+	got, err := ApplyNormalizers(raw, []string{"normalize_temp_paths"}, defs, nil)
+	if err != nil {
+		t.Fatalf("ApplyNormalizers: %v", err)
+	}
+	want := "path=<TMP> bare=<TMP>"
+	if got != want {
+		t.Fatalf("normalized output with TMPDIR=/tmp:\ngot:  %q\nwant: %q", got, want)
+	}
+}
+
 func TestStrictTargetStderrScrubbing(t *testing.T) {
 	cases := []struct {
 		name      string

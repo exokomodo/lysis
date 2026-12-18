@@ -1,9 +1,12 @@
-// Command lysis provides the CLI, clean-room firewall, oracle proxy, and MCP helpers for Lysis.
+// Command lysis provides the CLI, clean-room firewall, oracle proxy, Organon blueprints,
+// adapters, scaffolder, and spec-to-issue compiler for Lysis.
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -11,13 +14,17 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
 
 	"github.com/exokomodo/lysis/internal/adapters"
+	"github.com/exokomodo/lysis/internal/blueprints"
+	"github.com/exokomodo/lysis/internal/compiler"
 	"github.com/exokomodo/lysis/internal/firewall"
 	"github.com/exokomodo/lysis/internal/oracle"
+	"github.com/exokomodo/lysis/internal/scaffolder"
 	"github.com/exokomodo/lysis/internal/schemas"
 )
 
@@ -67,13 +74,32 @@ type verifyAuditOutput struct {
 	HeadSHA256 string `json:"head_sha256"`
 }
 
+type analyzeOutput struct {
+	RunID            string   `json:"run_id"`
+	AdaptersRun      []string `json:"adapters_run"`
+	Surfaces         int      `json:"surfaces"`
+	Features         int      `json:"features"`
+	Interfaces       int      `json:"interfaces"`
+	ConformanceTests int      `json:"conformance_tests"`
+	Ambiguities      []string `json:"ambiguities"`
+	WrittenFiles     []string `json:"written_files"`
+}
+
+type runCommandOutput struct {
+	DryRun        bool                            `json:"dry_run"`
+	BlueprintPath string                          `json:"blueprint_path,omitempty"`
+	Submitted     *blueprints.GraphSubmitResponse `json:"submitted,omitempty"`
+	Blueprint     *blueprints.GraphSubmitRequest  `json:"blueprint,omitempty"`
+}
+
+type compileIssuesOutput struct {
+	Result   *compiler.Result                  `json:"result"`
+	Expanded *blueprints.GraphMutationResponse `json:"expanded,omitempty"`
+}
+
 var plannedCommandMilestones = map[string]string{
-	"run":            "M2",
-	"analyze":        "M2-M4",
-	"scaffold":       "M2",
-	"compile-issues": "M2-M4",
-	"verify":         "M3",
-	"mcp":            "M3",
+	"verify": "M3",
+	"mcp":    "M3",
 }
 
 func main() {
@@ -100,8 +126,16 @@ func runWithLookup(args []string, stdout, stderr io.Writer, lookup adapters.Look
 		return runDoctor(args[1:], stdout, stderr, lookup)
 	case "init":
 		return runInit(args[1:], stdout, stderr)
+	case "run":
+		return runBlueprint(context.Background(), args[1:], stdout, stderr)
+	case "analyze":
+		return runAnalyze(context.Background(), args[1:], stdout, stderr)
 	case "audit":
 		return runAudit(args[1:], stdout, stderr)
+	case "scaffold":
+		return runScaffold(context.Background(), args[1:], stdout, stderr)
+	case "compile-issues":
+		return runCompileIssues(context.Background(), args[1:], stdout, stderr)
 	case "oracle-serve":
 		return runOracleServe(context.Background(), args[1:], stdout, stderr)
 	case "verify-audit":
@@ -245,6 +279,414 @@ func runInit(args []string, stdout, stderr io.Writer) int {
 	_, _ = fmt.Fprintf(stdout, "  mode:                   %s\n", out.Mode)
 	_, _ = fmt.Fprintf(stdout, "  is_synthetic_benchmark: %v\n", out.IsSyntheticBenchmark)
 	_, _ = fmt.Fprintf(stdout, "  ledger:                 %s\n", out.LedgerPath)
+	return 0
+}
+
+func runBlueprint(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("run", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	dir := fs.String("dir", ".", "workspace root directory")
+	graphID := fs.String("graph-id", "", "explicit Organon graph_id")
+	title := fs.String("title", "", "explicit Organon graph title")
+	targetKindsRaw := fs.String("target-kinds", "", "comma-separated target kinds (e.g. cli_tui,file_format_protocol)")
+	lang := fs.String("lang", "", "optional target implementation language hint")
+	syncGH := fs.Bool("sync-github-issues", false, "enable optional Stage 4 GitHub issue sync")
+	autoApprove := fs.Bool("auto-approve-clean-audit", false, "allow clean audit auto-approval for synthetic benchmark runs")
+	organonBin := fs.String("organon-bin", "", "explicit path to organon binary")
+	organonDB := fs.String("organon-db", "", "path to Organon SQLite database (defaults to <workspace>/organon.db)")
+	dryRun := fs.Bool("dry-run", false, "emit compiled Organon graph_submit JSON without submitting")
+	outPath := fs.String("out", "", "optional file path to write compiled blueprint JSON")
+	asJSON := fs.Bool("json", false, "emit structured JSON result")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+
+	root := strings.TrimSpace(*dir)
+	if fs.NArg() > 0 && root == "." {
+		root = fs.Arg(0)
+	}
+
+	ws, err := firewall.LoadWorkspace(root)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "run error: %v\n", err)
+		return 1
+	}
+
+	var kinds []schemas.TargetKind
+	for _, tok := range strings.Split(*targetKindsRaw, ",") {
+		if trimmed := strings.TrimSpace(tok); trimmed != "" {
+			kinds = append(kinds, schemas.TargetKind(trimmed))
+		}
+	}
+
+	bp, err := blueprints.BuildMasterBlueprint(ws, blueprints.BlueprintOptions{
+		GraphID:               *graphID,
+		Title:                 *title,
+		TargetKinds:           kinds,
+		TargetLanguage:        *lang,
+		SyncGitHubIssues:      *syncGH,
+		AutoApproveCleanAudit: *autoApprove,
+	})
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "run error: compile blueprint: %v\n", err)
+		return 1
+	}
+
+	if p := strings.TrimSpace(*outPath); p != "" {
+		if err := writePrettyJSONFile(p, bp); err != nil {
+			_, _ = fmt.Fprintf(stderr, "run error: write blueprint: %v\n", err)
+			return 1
+		}
+	}
+
+	if *dryRun {
+		return writeJSON(stdout, stderr, bp)
+	}
+
+	dbPath := strings.TrimSpace(*organonDB)
+	if dbPath == "" {
+		dbPath = filepath.Join(ws.Root, "organon.db")
+	}
+
+	client, err := blueprints.NewOrganonClient(*organonBin, dbPath)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "run error: locate organon binary (use --dry-run to emit JSON without Organon): %v\n", err)
+		return 1
+	}
+
+	sub, err := client.GraphSubmit(ctx, bp)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "run error: organon graph_submit: %v\n", err)
+		return 1
+	}
+
+	if ws.Config.GraphID == "" {
+		nextCfg := ws.Config
+		nextCfg.GraphID = sub.GraphID
+		_ = ws.UpdateConfig(nextCfg)
+	}
+
+	if *asJSON {
+		return writeJSON(stdout, stderr, runCommandOutput{
+			DryRun:        false,
+			BlueprintPath: strings.TrimSpace(*outPath),
+			Submitted:     sub,
+		})
+	}
+
+	_, _ = fmt.Fprintf(stdout, "submitted Organon work graph %s\n", sub.GraphID)
+	_, _ = fmt.Fprintf(stdout, "  run_id:      %s\n", sub.RunID)
+	_, _ = fmt.Fprintf(stdout, "  revision:    %d\n", sub.Revision)
+	_, _ = fmt.Fprintf(stdout, "  ready_nodes: %s\n", strings.Join(sub.ReadyNodes, ", "))
+	_, _ = fmt.Fprintf(stdout, "  cycles:      %d\n", len(sub.CyclesDetected))
+	if sub.VisualizerURL != "" {
+		_, _ = fmt.Fprintf(stdout, "  visualizer:  %s\n", sub.VisualizerURL)
+	}
+	return 0
+}
+
+func runAnalyze(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("analyze", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	dir := fs.String("dir", ".", "workspace root directory")
+	targetPath := fs.String("target", "", "target executable or artifact path (defaults to lysis.toml target_ref)")
+	corpusRaw := fs.String("corpus", "", "comma-separated file/directory paths for format-corpus inspection")
+	adaptersRaw := fs.String("adapters", "auto", "comma-separated built-in adapters: auto, cli-probe, format-corpus")
+	asJSON := fs.Bool("json", false, "emit analysis summary as JSON")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+
+	root := strings.TrimSpace(*dir)
+	if fs.NArg() > 0 && root == "." {
+		root = fs.Arg(0)
+	}
+
+	ws, err := firewall.LoadWorkspace(root)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "analyze error: %v\n", err)
+		return 1
+	}
+
+	resolvedTarget := strings.TrimSpace(*targetPath)
+	if resolvedTarget == "" {
+		resolvedTarget = strings.TrimSpace(ws.Config.TargetRef)
+	}
+
+	var corpusPaths []string
+	for _, p := range strings.Split(*corpusRaw, ",") {
+		if trimmed := strings.TrimSpace(p); trimmed != "" {
+			corpusPaths = append(corpusPaths, trimmed)
+		}
+	}
+
+	selected := parseCSVLower(*adaptersRaw)
+	autoMode := len(selected) == 0 || slices.Contains(selected, "auto")
+	wantCLI := slices.Contains(selected, "cli-probe")
+	wantFormat := slices.Contains(selected, "format-corpus")
+
+	if autoMode {
+		if resolvedTarget != "" {
+			if info, statErr := os.Stat(resolvedTarget); statErr == nil && !info.IsDir() {
+				wantCLI = true
+			}
+		}
+		if len(corpusPaths) > 0 {
+			wantFormat = true
+		} else if resolvedTarget != "" {
+			if info, statErr := os.Stat(resolvedTarget); statErr == nil && info.IsDir() {
+				wantFormat = true
+			}
+		}
+	}
+
+	if !wantCLI && !wantFormat {
+		_, _ = fmt.Fprintf(stderr, "analyze error: no applicable adapters selected (pass --target and/or --corpus)\n")
+		return 1
+	}
+
+	var (
+		inv         adapters.SurfaceInventory
+		fragments   []adapters.AnalysisFragment
+		adaptersRun []string
+	)
+
+	if wantCLI {
+		if resolvedTarget == "" {
+			_, _ = fmt.Fprintf(stderr, "analyze error: cli-probe requires --target\n")
+			return 1
+		}
+		cliAdapter := adapters.NewCLIProbeAdapter()
+		ref := adapters.TargetRef{Kind: schemas.TargetCLITUI, Path: resolvedTarget}
+		surf, err := cliAdapter.Discover(ctx, ref, ws.RoomACapturesDir())
+		if err != nil {
+			_, _ = fmt.Fprintf(stderr, "analyze error (cli-probe discover): %v\n", err)
+			return 1
+		}
+		mergeSurfaceFragment(&inv, surf)
+		_ = writePrettyJSONFile(filepath.Join(ws.RoomAFragmentsDir(), "cli-probe.surface.json"), surf)
+
+		frag, err := cliAdapter.Analyze(ctx, ref, inv, ws.RoomACapturesDir())
+		if err != nil {
+			_, _ = fmt.Fprintf(stderr, "analyze error (cli-probe analyze): %v\n", err)
+			return 1
+		}
+		fragments = append(fragments, frag)
+		adaptersRun = append(adaptersRun, cliAdapter.Name())
+		_ = writePrettyJSONFile(filepath.Join(ws.RoomAFragmentsDir(), "cli-probe.analysis.json"), frag)
+	}
+
+	if wantFormat {
+		fmtTarget := adapters.TargetRef{
+			Kind: schemas.TargetFileFormatProtocol,
+			Metadata: map[string]any{
+				"corpus_paths": corpusPaths,
+			},
+		}
+		if len(corpusPaths) == 0 && resolvedTarget != "" {
+			fmtTarget.Path = resolvedTarget
+		}
+		fmtAdapter := adapters.NewFormatCorpusAdapter()
+		surf, err := fmtAdapter.Discover(ctx, fmtTarget, ws.RoomACapturesDir())
+		if err != nil {
+			_, _ = fmt.Fprintf(stderr, "analyze error (format-corpus discover): %v\n", err)
+			return 1
+		}
+		mergeSurfaceFragment(&inv, surf)
+		_ = writePrettyJSONFile(filepath.Join(ws.RoomAFragmentsDir(), "format-corpus.surface.json"), surf)
+
+		frag, err := fmtAdapter.Analyze(ctx, fmtTarget, inv, ws.RoomACapturesDir())
+		if err != nil {
+			_, _ = fmt.Fprintf(stderr, "analyze error (format-corpus analyze): %v\n", err)
+			return 1
+		}
+		fragments = append(fragments, frag)
+		adaptersRun = append(adaptersRun, fmtAdapter.Name())
+		_ = writePrettyJSONFile(filepath.Join(ws.RoomAFragmentsDir(), "format-corpus.analysis.json"), frag)
+	}
+
+	bundle, err := adapters.AssembleSanitizedBundle(ws, inv, fragments)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "analyze error: assemble sanitized bundle: %v\n", err)
+		return 1
+	}
+
+	out := analyzeOutput{
+		RunID:            ws.Config.RunID,
+		AdaptersRun:      adaptersRun,
+		Surfaces:         len(inv.Surfaces),
+		Features:         len(bundle.FeatureInventory.Features),
+		Interfaces:       len(bundle.BehavioralSpec.Interfaces),
+		ConformanceTests: len(bundle.ConformanceManifest.Tests),
+		Ambiguities:      bundle.Ambiguities,
+		WrittenFiles:     bundle.WrittenFiles,
+	}
+	if *asJSON {
+		return writeJSON(stdout, stderr, out)
+	}
+
+	_, _ = fmt.Fprintf(stdout, "stage 1-2 analysis complete for %s\n", out.RunID)
+	_, _ = fmt.Fprintf(stdout, "  adapters:          %s\n", strings.Join(out.AdaptersRun, ", "))
+	_, _ = fmt.Fprintf(stdout, "  surfaces:          %d\n", out.Surfaces)
+	_, _ = fmt.Fprintf(stdout, "  features:          %d\n", out.Features)
+	_, _ = fmt.Fprintf(stdout, "  interfaces:        %d\n", out.Interfaces)
+	_, _ = fmt.Fprintf(stdout, "  conformance_tests: %d\n", out.ConformanceTests)
+	_, _ = fmt.Fprintf(stdout, "  ambiguities:       %d\n", len(out.Ambiguities))
+	return 0
+}
+
+func runScaffold(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("scaffold", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	dir := fs.String("dir", ".", "workspace root directory")
+	lang := fs.String("lang", "", "approved target template language: c, golang, python, rust, typescript")
+	name := fs.String("name", "", "target repository name (defaults to workspace run_id)")
+	dest := fs.String("dest", "", "destination target repository directory (defaults to <workspace>/room-b/target-repo)")
+	templatesDir := fs.String("templates-dir", "", "path to exokomodo/templates checkout")
+	specsDir := fs.String("specs-dir", "", "path to promoted clean-room specs (defaults to <workspace>/room-b/specs)")
+	withCUJ := fs.Bool("with-cuj", false, "emit cuj-design-compatible cuj/<slug>/ layout without Git submodules")
+	force := fs.Bool("force", false, "overwrite non-empty destination directory")
+	smokeCheck := fs.Bool("smoke-check", false, "run optional native build/test smoke check")
+	asJSON := fs.Bool("json", false, "emit scaffold metadata as JSON")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+
+	var ws *firewall.Workspace
+	loaded, err := firewall.LoadWorkspace(strings.TrimSpace(*dir))
+	if err == nil {
+		ws = loaded
+	} else if !errors.Is(err, firewall.ErrWorkspaceNotInitialized) || strings.TrimSpace(*dest) == "" {
+		_, _ = fmt.Fprintf(stderr, "scaffold error: %v\n", err)
+		return 1
+	}
+
+	res, err := scaffolder.Scaffold(ctx, ws, scaffolder.Options{
+		Language:      *lang,
+		Name:          *name,
+		DestDir:       *dest,
+		TemplatesDir:  *templatesDir,
+		SpecsDir:      *specsDir,
+		WithCUJ:       *withCUJ,
+		Force:         *force,
+		RunSmokeCheck: *smokeCheck,
+	})
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "scaffold error: %v\n", err)
+		return 1
+	}
+
+	if *asJSON {
+		return writeJSON(stdout, stderr, res)
+	}
+
+	_, _ = fmt.Fprintf(stdout, "scaffolded %s repository %q at %s\n", res.Language, res.Name, res.DestDir)
+	_, _ = fmt.Fprintf(stdout, "  commit_sha:     %s\n", res.CommitSHA)
+	_, _ = fmt.Fprintf(stdout, "  copied_specs:   %d\n", len(res.CopiedSpecs))
+	_, _ = fmt.Fprintf(stdout, "  generated_cujs: %d\n", len(res.GeneratedCUJs))
+	_, _ = fmt.Fprintf(stdout, "  makefile_fixed: %v\n", res.MakefileFixed)
+	return 0
+}
+
+func runCompileIssues(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("compile-issues", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	dir := fs.String("dir", ".", "workspace root directory")
+	specsDir := fs.String("specs-dir", "", "path to promoted Room B specs (defaults to <workspace>/room-b/specs)")
+	outDir := fs.String("out-dir", "", "output directory for compiled issues (defaults to <workspace>/room-b/issues)")
+	lang := fs.String("lang", "", "target language hint for owned_paths globs")
+	organonRunID := fs.String("organon-run-id", "", "Organon run_id embedded in stage5-expand.json")
+	parentNodeID := fs.String("parent-node-id", blueprints.DefaultStage4ExpandAnchor, "Organon parent_node_id anchor for stage5-expand.json")
+	expectedRev := fs.Int("expected-revision", 0, "optional Organon expected_revision for stage5-expand.json")
+	parityRaw := fs.String("parity", "", "comma-separated parity overrides (e.g. FEAT-0001=must-have,slug=drop)")
+	expand := fs.Bool("expand", false, "also submit stage5-expand.json to Organon via graph_expand")
+	organonBin := fs.String("organon-bin", "", "explicit path to organon binary (for --expand)")
+	organonDB := fs.String("organon-db", "", "path to Organon SQLite database (for --expand)")
+	asJSON := fs.Bool("json", false, "emit compilation output as JSON")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+
+	root := strings.TrimSpace(*dir)
+	if fs.NArg() > 0 && root == "." {
+		root = fs.Arg(0)
+	}
+
+	var ws *firewall.Workspace
+	loaded, err := firewall.LoadWorkspace(root)
+	if err == nil {
+		ws = loaded
+	} else if !errors.Is(err, firewall.ErrWorkspaceNotInitialized) || strings.TrimSpace(*specsDir) == "" {
+		_, _ = fmt.Fprintf(stderr, "compile-issues error: %v\n", err)
+		return 1
+	}
+
+	overrides := make(map[string]string)
+	for _, pair := range strings.Split(*parityRaw, ",") {
+		pair = strings.TrimSpace(pair)
+		if pair == "" {
+			continue
+		}
+		k, v, ok := strings.Cut(pair, "=")
+		if !ok || strings.TrimSpace(k) == "" || strings.TrimSpace(v) == "" {
+			_, _ = fmt.Fprintf(stderr, "compile-issues error: invalid --parity entry %q (expected key=decision)\n", pair)
+			return 2
+		}
+		overrides[strings.TrimSpace(k)] = strings.TrimSpace(v)
+	}
+
+	var revPtr *int
+	if *expectedRev > 0 {
+		v := *expectedRev
+		revPtr = &v
+	}
+
+	res, err := compiler.Compile(ws, compiler.Options{
+		SpecsDir:         *specsDir,
+		OutputDir:        *outDir,
+		Language:         *lang,
+		ParityOverrides:  overrides,
+		OrganonRunID:     *organonRunID,
+		ParentNodeID:     *parentNodeID,
+		ExpectedRevision: revPtr,
+	})
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "compile-issues error: %v\n", err)
+		return 1
+	}
+
+	var expanded *blueprints.GraphMutationResponse
+	if *expand {
+		dbPath := strings.TrimSpace(*organonDB)
+		if dbPath == "" && ws != nil {
+			dbPath = filepath.Join(ws.Root, "organon.db")
+		}
+		client, err := blueprints.NewOrganonClient(*organonBin, dbPath)
+		if err != nil {
+			_, _ = fmt.Fprintf(stderr, "compile-issues error: locate organon binary: %v\n", err)
+			return 1
+		}
+		mut, err := client.GraphExpand(ctx, res.Stage5Expand)
+		if err != nil {
+			_, _ = fmt.Fprintf(stderr, "compile-issues error: organon graph_expand: %v\n", err)
+			return 1
+		}
+		expanded = mut
+	}
+
+	if *asJSON {
+		return writeJSON(stdout, stderr, compileIssuesOutput{
+			Result:   res,
+			Expanded: expanded,
+		})
+	}
+
+	_, _ = fmt.Fprintf(stdout, "compiled %d validated issue(s) into %s\n", len(res.Issues), res.OutputDir)
+	_, _ = fmt.Fprintf(stdout, "  index:         %s\n", res.IndexPath)
+	_, _ = fmt.Fprintf(stdout, "  stage5_expand: %s\n", res.Stage5ExpandPath)
+	if expanded != nil {
+		_, _ = fmt.Fprintf(stdout, "  organon_expand: revision=%d added_nodes=%d\n", expanded.Revision, len(expanded.AddedNodes))
+	}
 	return 0
 }
 
@@ -465,6 +907,39 @@ func runOracleServe(parentCtx context.Context, args []string, stdout, stderr io.
 	}
 }
 
+func mergeSurfaceFragment(inv *adapters.SurfaceInventory, frag adapters.SurfaceFragment) {
+	for _, k := range frag.TargetKinds {
+		if k != "" && !slices.Contains(inv.TargetKinds, k) {
+			inv.TargetKinds = append(inv.TargetKinds, k)
+		}
+	}
+	inv.Surfaces = append(inv.Surfaces, frag.Surfaces...)
+}
+
+func parseCSVLower(raw string) []string {
+	var out []string
+	for _, tok := range strings.Split(raw, ",") {
+		if t := strings.ToLower(strings.TrimSpace(tok)); t != "" {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+func writePrettyJSONFile(path string, v any) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(v); err != nil {
+		return err
+	}
+	return os.WriteFile(path, buf.Bytes(), 0o644)
+}
+
 func formatToolStatus(t adapters.ToolProbeResult) string {
 	if !t.Available {
 		return "not found"
@@ -489,20 +964,20 @@ func printUsage(w io.Writer) {
 	_, _ = fmt.Fprintln(w, "Usage:")
 	_, _ = fmt.Fprintln(w, "  lysis <command> [flags]")
 	_, _ = fmt.Fprintln(w)
-	_, _ = fmt.Fprintln(w, "Commands (M0-M1):")
+	_, _ = fmt.Fprintln(w, "Commands (M0-M2):")
 	_, _ = fmt.Fprintln(w, "  version         Print binary version and Go runtime metadata (--json)")
 	_, _ = fmt.Fprintln(w, "  doctor          Probe Organon, external RE tools, and embedded v1 schemas (--json)")
 	_, _ = fmt.Fprintln(w, "  init            Initialize an isolated Room A / Firewall / Room B workspace")
+	_, _ = fmt.Fprintln(w, "  run             Compile and submit (or --dry-run emit) a Stages 1-4 Organon work graph")
+	_, _ = fmt.Fprintln(w, "  analyze         Execute Stage 1-2 built-in adapters and reducers into a sanitized spec bundle")
 	_, _ = fmt.Fprintln(w, "  audit           Run the 5-stage Contamination Scanner and promote clean artifacts")
 	_, _ = fmt.Fprintln(w, "  verify-audit    Verify the SHA-256 hash chain of provenance-audit.v1.jsonl")
+	_, _ = fmt.Fprintln(w, "  scaffold        Scaffold a clean-room target repo via exokomodo/templates")
+	_, _ = fmt.Fprintln(w, "  compile-issues  Compile promoted specs into local Room B issues and stage5-expand.json")
 	_, _ = fmt.Fprintln(w, "  oracle-serve    Start the isolated Black-Box Oracle Proxy server (HTTP or Unix socket)")
 	_, _ = fmt.Fprintln(w, "  help            Show this help message")
 	_, _ = fmt.Fprintln(w)
-	_, _ = fmt.Fprintln(w, "Planned Commands (M2-M4):")
-	_, _ = fmt.Fprintln(w, "  run             Compile and submit a 5-stage Organon REA work graph (M2)")
-	_, _ = fmt.Fprintln(w, "  analyze         Execute Stage 1-2 surface discovery and analyzer adapters (M2-M4)")
-	_, _ = fmt.Fprintln(w, "  scaffold        Scaffold a clean-room target repo via exokomodo/templates (M2)")
-	_, _ = fmt.Fprintln(w, "  compile-issues  Compile promoted specs into local Room B issues and graph_expand payloads (M2-M4)")
+	_, _ = fmt.Fprintln(w, "Planned Commands (M3):")
 	_, _ = fmt.Fprintln(w, "  verify          Run differential conformance verification against golden fixtures or Oracle Proxy (M3)")
 	_, _ = fmt.Fprintln(w, "  mcp             Start the thin Lysis MCP helper server (M3)")
 }

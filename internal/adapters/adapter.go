@@ -58,13 +58,15 @@ type SurfaceInventory struct {
 
 // AnalysisFragment holds Stage 2 deep analysis output from a single adapter.
 type AnalysisFragment struct {
-	Adapter          string                    `json:"adapter"`
-	Features         []schemas.Feature         `json:"features,omitempty"`
-	DataSchemas      map[string]map[string]any `json:"data_schemas,omitempty"`
-	Interfaces       []schemas.InterfaceSpec   `json:"interfaces,omitempty"`
-	ConformanceTests []schemas.ConformanceTest `json:"conformance_tests,omitempty"`
-	Ambiguities      []string                  `json:"ambiguities,omitempty"`
-	Metadata         map[string]any            `json:"metadata,omitempty"`
+	Adapter          string                                 `json:"adapter"`
+	Features         []schemas.Feature                      `json:"features,omitempty"`
+	DataSchemas      map[string]map[string]any              `json:"data_schemas,omitempty"`
+	Interfaces       []schemas.InterfaceSpec                `json:"interfaces,omitempty"`
+	WireConstants    []schemas.WireInteroperabilityConstant `json:"wire_interoperability_constants,omitempty"`
+	UserJourneys     []schemas.UserJourney                  `json:"user_journeys,omitempty"`
+	ConformanceTests []schemas.ConformanceTest              `json:"conformance_tests,omitempty"`
+	Ambiguities      []string                               `json:"ambiguities,omitempty"`
+	Metadata         map[string]any                         `json:"metadata,omitempty"`
 }
 
 // AnalyzerAdapter executes Stage 1 surface discovery and Stage 2 deep analysis

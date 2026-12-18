@@ -103,15 +103,12 @@ func normalizeWhitespace(s string) string {
 
 func normalizePaths(s, placeholder string, extraPaths []string) string {
 	out := s
-	// Replace longest concrete paths first to avoid partial prefix replacement.
-	paths := make([]string, 0, len(extraPaths)+2)
+	// Replace longest explicit extraPaths first to avoid partial prefix replacement.
+	paths := make([]string, 0, len(extraPaths))
 	for _, p := range extraPaths {
 		if trimmed := strings.TrimSpace(p); trimmed != "" {
 			paths = append(paths, trimmed)
 		}
-	}
-	if tmpDir := strings.TrimRight(os.TempDir(), string(os.PathSeparator)); tmpDir != "" && tmpDir != "/" {
-		paths = append(paths, tmpDir)
 	}
 	sort.Slice(paths, func(i, j int) bool {
 		return len(paths[i]) > len(paths[j])
@@ -119,7 +116,18 @@ func normalizePaths(s, placeholder string, extraPaths []string) string {
 	for _, p := range paths {
 		out = strings.ReplaceAll(out, p, placeholder)
 	}
-	return reTempPath.ReplaceAllString(out, placeholder)
+
+	// Match full temporary paths before replacing bare os.TempDir() prefixes so Linux
+	// runners (where os.TempDir() == "/tmp") normalize "/tmp/run-42/store.lkv" to "<TMP>"
+	// instead of "<TMP>/run-42/store.lkv".
+	out = reTempPath.ReplaceAllString(out, placeholder)
+	if tmpDir := strings.TrimRight(os.TempDir(), string(os.PathSeparator)); tmpDir != "" && tmpDir != "/" {
+		if reTmpChild, err := regexp.Compile(regexp.QuoteMeta(tmpDir) + `/[^\s"':,;\)\]]+`); err == nil {
+			out = reTmpChild.ReplaceAllString(out, placeholder)
+		}
+		out = strings.ReplaceAll(out, tmpDir, placeholder)
+	}
+	return out
 }
 
 func normalizeFloats(s string, tolerance float64) string {

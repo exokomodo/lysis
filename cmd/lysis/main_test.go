@@ -231,10 +231,6 @@ func TestRunOracleServeLifecycle(t *testing.T) {
 
 func TestRunPlannedStubCommands(t *testing.T) {
 	stubs := []string{
-		"run",
-		"analyze",
-		"scaffold",
-		"compile-issues",
 		"verify",
 		"mcp",
 	}
@@ -247,6 +243,32 @@ func TestRunPlannedStubCommands(t *testing.T) {
 		if !strings.Contains(stderr.String(), "Design 0003") {
 			t.Errorf("command %q stderr = %q, want Design 0003 reference", cmd, stderr.String())
 		}
+	}
+}
+
+func TestRunDryRunBlueprintCLI(t *testing.T) {
+	wsDir := filepath.Join(t.TempDir(), "bp-ws")
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"init", "--dir", wsDir, "--run-id", "lysis-bp-cli", "--synthetic-benchmark"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("init code=%d stderr=%s", code, stderr.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	code := run([]string{"run", "--dir", wsDir, "--target-kinds", "cli_tui,file_format_protocol", "--dry-run"}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("run --dry-run code=%d stderr=%s", code, stderr.String())
+	}
+
+	var raw map[string]any
+	if err := json.Unmarshal(stdout.Bytes(), &raw); err != nil {
+		t.Fatalf("invalid dry-run JSON: %v\n%s", err, stdout.String())
+	}
+	if raw["graph_id"] != "lysis-bp-cli" {
+		t.Fatalf("graph_id = %v, want lysis-bp-cli", raw["graph_id"])
+	}
+	if _, ok := raw["isolation_policy"]; !ok {
+		t.Fatalf("expected isolation_policy in clean-room blueprint")
 	}
 }
 
